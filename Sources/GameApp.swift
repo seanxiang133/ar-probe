@@ -13,6 +13,7 @@ import SwiftUI
 import UIKit
 import ARKit
 import RealityKit
+import AVFoundation
 import simd
 
 // MARK: - App 入口
@@ -80,7 +81,9 @@ final class MusicSynth {
                 if Double(i) < attack { env = Double(i) / attack }
                 let remaining = Double(count - i)
                 if remaining < release { env *= remaining / release }
-                loopSamples.append(Float(v * env * 0.22))
+                // 八音盒比唱片响一点，方便外放时听清
+                let amp = (index == 3) ? 0.34 : 0.22
+                loopSamples.append(Float(v * env * amp))
             }
             loopSamples.append(contentsOf: Array(repeating: 0, count: Int(Double(sampleRate) * 0.05)))
         }
@@ -329,10 +332,37 @@ final class GameViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
         buildLayout()
+        configureAudioSession()
         startSession()
         buildButtons()
         addTapGesture()
         autoLoadIfNeeded()
+    }
+
+    // MARK: 音频会话
+
+    /// 关键：用 .playback 类别，声音才会走扬声器，且不受静音键影响。
+    /// 默认的 ambient 类别在静音键打开时会直接静音，外放体验会很差。
+    private func configureAudioSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            status.text = "⚠️ 音频会话配置失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 当前是耳机还是外放
+    private func audioRouteDescription() -> String {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        let headsetPorts: [AVAudioSession.Port] = [
+            .headphones, .bluetoothA2DP, .bluetoothLE, .bluetoothHFP, .usbAudio
+        ]
+        let hasHeadset = outputs.contains { headsetPorts.contains($0.portType) }
+        return hasHeadset
+            ? "🎧 耳机：可听出左右方位"
+            : "🔊 外放：只有远近变化（左右听不出，属正常）"
     }
 
     // MARK: 布局
@@ -554,7 +584,7 @@ final class GameViewController: UIViewController {
             return
         }
         addAnchorEntity(kind: "musicbox", transform: transform, melodyIndex: 3)
-        status.text = "八音盒 \(count + 1)/8 已放好 —— 它是隐身的，只能靠听"
+        status.text = "八音盒 \(count + 1)/8 已放好 —— 隐身，只能靠听\n" + audioRouteDescription()
     }
 
     // MARK: 八音盒
@@ -622,13 +652,13 @@ final class GameViewController: UIViewController {
             let controller = boxControllers[uuid]
             let wasAudible = boxAudible[uuid] ?? false
 
-            // 声音范围：4.5 米内起播，超过 5 米彻底静音（中间留滞后区避免抖动）
-            if d > 5.0 {
+            // 声音范围：2.7 米内起播，超过 3 米彻底静音（中间留滞后区避免抖动）
+            if d > 3.0 {
                 if wasAudible {
                     controller?.stop()
                     boxAudible[uuid] = false
                 }
-            } else if d < 4.5 {
+            } else if d < 2.7 {
                 if !wasAudible {
                     controller?.play()
                     boxAudible[uuid] = true
