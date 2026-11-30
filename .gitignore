@@ -19,3 +19,5 @@ Package.resolved
 # Xcode 用户数据
 xcuserdata/
 *.xcuserstate
+
+downloads/
