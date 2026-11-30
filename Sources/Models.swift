@@ -251,11 +251,11 @@ enum SceneBuilder {
 
     // MARK: 音符（飘动特效）
 
-    static func makeNote() -> Entity {
+    static func makeNote(color: UIColor) -> Entity {
         let root = Entity()
         root.name = "noteRoot"
 
-        let mat = Palette.metal(Palette.cream)
+        let mat = Palette.metal(color)
 
         let head = ball(0.016, mat)
         head.scale = SIMD3<Float>(1.25, 0.9, 1.0)

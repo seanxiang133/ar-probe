@@ -141,7 +141,7 @@ final class GameViewController: UIViewController {
         inventoryStrip.axis = .horizontal
         inventoryStrip.spacing = 10
         inventoryStrip.alignment = .center
-        inventoryStrip.distribution = .fillProportionally
+        inventoryStrip.distribution = .fill
         inventoryStrip.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(inventoryStrip)
 
@@ -418,11 +418,17 @@ final class GameViewController: UIViewController {
 
     private func spawnNote(at p: SIMD3<Float>) {
         let anchor = AnchorEntity(world: p)
-        let note = SceneBuilder.makeNote()
+        let melody = currentMelody ?? 0
+        let note = SceneBuilder.makeNote(color: Palette.recordColors[melody % Palette.recordColors.count])
         note.orientation = simd_quatf(angle: Float.random(in: 0...(2 * .pi)), axis: SIMD3<Float>(0, 1, 0))
         anchor.addChild(note)
         arView.scene.addAnchor(anchor)
         notes.append(NoteFx(anchor: anchor, age: 0, phase: Float.random(in: 0...(2 * .pi)), origin: p))
+    }
+
+    private var currentMelody: Int? {
+        guard let pid = playingID else { return nil }
+        return collected.first(where: { $0.id == pid })?.melody
     }
 
     private func updateNotes(dt: Float) {
