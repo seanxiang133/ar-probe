@@ -307,8 +307,9 @@ final class GameViewController: UIViewController {
     private var boxControllers: [UUID: AudioPlaybackController] = [:]
     private var boxModels: [UUID: Entity] = [:]
     private var boxRevealed: [UUID: Bool] = [:]
+    private var boxAudible: [UUID: Bool] = [:]
+    private var boxRestartAt: [UUID: Date] = [:]
     private var tickTimer: Timer?
-    private var boxLoopTimer: Timer?
     private var collectedBoxes = 0
 
     private var restoreFallbackScheduled = false
@@ -567,7 +568,9 @@ final class GameViewController: UIViewController {
                 inputMode: .spatial,
                 loadingStrategy: .preload
             )
-            boxControllers[uuid] = anchorEntity.playAudio(resource)
+            let controller = anchorEntity.playAudio(resource)
+            controller.stop()          // 先静音，走近 4.5 米内才由 tick 起播
+            boxControllers[uuid] = controller
         } catch {
             status.text = "❌ 八音盒音频加载失败：\(error.localizedDescription)"
         }
@@ -611,19 +614,34 @@ final class GameViewController: UIViewController {
         guard let frame = arView.session.currentFrame else { return }
         let c = frame.camera.transform.columns.3
         let cameraPos = SIMD3<Float>(c.x, c.y, c.z)
+        let now = Date()
 
         for (uuid, model) in boxModels {
             guard let spec = specByID[uuid] else { continue }
             let d = simd_distance(cameraPos, SIMD3<Float>(spec.x, spec.y, spec.z))
+            let controller = boxControllers[uuid]
+            let wasAudible = boxAudible[uuid] ?? false
 
-            // 手动收窄声音范围：1.5 米内满音量，5 米外完全静音
-            // （RealityKit 自带的衰减对小房间太宽松，这里再叠一层陡降曲线）
-            if let controller = boxControllers[uuid] {
-                let raw: Float = (5.0 - d) / 3.5
-                controller.volume = max(0.0, min(1.0, raw))
+            // 声音范围：4.5 米内起播，超过 5 米彻底静音（中间留滞后区避免抖动）
+            if d > 5.0 {
+                if wasAudible {
+                    controller?.stop()
+                    boxAudible[uuid] = false
+                }
+            } else if d < 4.5 {
+                if !wasAudible {
+                    controller?.play()
+                    boxAudible[uuid] = true
+                    boxRestartAt[uuid] = now
+                } else if let t = boxRestartAt[uuid], now.timeIntervalSince(t) > 19.0 {
+                    // 曲子约 20 秒，到点重播以维持循环
+                    controller?.stop()
+                    controller?.play()
+                    boxRestartAt[uuid] = now
+                }
             }
 
-            // 显形半径收窄到 2.2 米
+            // 显形半径 2.2 米
             let reveal = d < 2.2
             if boxRevealed[uuid] != reveal {
                 boxRevealed[uuid] = reveal
@@ -668,21 +686,9 @@ final class GameViewController: UIViewController {
             model.isEnabled = false
             boxModels[anchor.identifier] = model
             boxRevealed[anchor.identifier] = false
+            boxAudible[anchor.identifier] = false
             startBoxAudio(uuid: anchor.identifier, anchorEntity: anchorEntity)
             startTickTimer()
-            startBoxLoopTimer()
-        }
-    }
-
-    /// 八音盒曲子约 20 秒，到点重播一次
-    private func startBoxLoopTimer() {
-        guard boxLoopTimer == nil else { return }
-        boxLoopTimer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            for (_, controller) in self.boxControllers {
-                controller.stop()
-                controller.play()
-            }
         }
     }
 
@@ -865,11 +871,11 @@ final class GameViewController: UIViewController {
     private func clearAll(silent: Bool = false) {
         tickTimer?.invalidate()
         tickTimer = nil
-        boxLoopTimer?.invalidate()
-        boxLoopTimer = nil
         boxControllers.removeAll()
         boxModels.removeAll()
         boxRevealed.removeAll()
+        boxAudible.removeAll()
+        boxRestartAt.removeAll()
         collectedBoxes = 0
 
         for (_, anchorEntity) in entityAnchors {
