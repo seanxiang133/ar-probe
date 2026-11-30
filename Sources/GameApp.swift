@@ -138,6 +138,72 @@ final class MusicSynth {
         var x = v.littleEndian
         return Data(bytes: &x, count: 4)
     }
+
+    // MARK: 音效（全部代码合成，无素材依赖）
+
+    enum Sfx: Int {
+        case pickup = 0
+        case place = 1
+        case collect = 2
+        case deny = 3
+    }
+
+    private var sfxCache: [Int: URL] = [:]
+
+    func sfxURL(_ kind: Sfx) throws -> URL {
+        if let cached = sfxCache[kind.rawValue] { return cached }
+
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let url = docs.appendingPathComponent("sfx\(kind.rawValue).wav")
+        if FileManager.default.fileExists(atPath: url.path) {
+            sfxCache[kind.rawValue] = url
+            return url
+        }
+
+        let samples = makeSfxSamples(kind)
+        let data = MusicSynth.makeWAV(samples: samples, sampleRate: 44_100)
+        try data.write(to: url)
+        sfxCache[kind.rawValue] = url
+        return url
+    }
+
+    private func makeSfxSamples(_ kind: Sfx) -> [Float] {
+        let sr = 44_100.0
+        var out: [Float] = []
+
+        /// 一个带包络的滑音
+        func tone(_ f0: Double, _ f1: Double, _ dur: Double, _ amp: Double) {
+            let n = max(1, Int(sr * dur))
+            for i in 0..<n {
+                let p = Double(i) / Double(n)
+                let f = f0 + (f1 - f0) * p
+                let t = Double(i) / sr
+                let env = sin(Double.pi * p)          // 0 → 1 → 0
+                out.append(Float(sin(2 * .pi * f * t) * env * amp))
+            }
+        }
+
+        func gap(_ dur: Double) {
+            out.append(contentsOf: Array(repeating: 0, count: Int(sr * dur)))
+        }
+
+        switch kind {
+        case .pickup:
+            tone(880, 1320, 0.12, 0.38)
+        case .place:
+            tone(320, 180, 0.10, 0.42)
+            gap(0.015)
+            tone(520, 520, 0.07, 0.20)
+        case .collect:
+            tone(523.25, 523.25, 0.09, 0.30); gap(0.02)
+            tone(659.25, 659.25, 0.09, 0.30); gap(0.02)
+            tone(783.99, 783.99, 0.09, 0.30); gap(0.02)
+            tone(1046.5, 1046.5, 0.22, 0.32)
+        case .deny:
+            tone(300, 190, 0.18, 0.30)
+        }
+        return out
+    }
 }
 
 // MARK: - 数据模型
@@ -306,13 +372,20 @@ final class GameViewController: UIViewController {
     private let cameraAnchor = AnchorEntity(.camera)
     private var heldEntity: Entity?
 
+    // 逐帧动画
+    private var frameSub: Any?
+    private var tickAccum: Float = 0
+    private var turntableByID: [UUID: Entity] = [:]
+    private var boxTargetScale: [UUID: Float] = [:]
+    private var crosshairActive = false
+    private let hud = UILabel()
+
     // 八音盒专用
     private var boxControllers: [UUID: AudioPlaybackController] = [:]
     private var boxModels: [UUID: Entity] = [:]
     private var boxRevealed: [UUID: Bool] = [:]
     private var boxAudible: [UUID: Bool] = [:]
     private var boxRestartAt: [UUID: Date] = [:]
-    private var tickTimer: Timer?
     private var collectedBoxes = 0
 
     private var restoreFallbackScheduled = false
@@ -381,6 +454,17 @@ final class GameViewController: UIViewController {
         status.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(status)
 
+        hud.textColor = UIColor.systemTeal
+        hud.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
+        hud.textAlignment = .center
+        hud.numberOfLines = 1
+        hud.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        hud.layer.cornerRadius = 8
+        hud.clipsToBounds = true
+        hud.text = ""
+        hud.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(hud)
+
         row.axis = .horizontal
         row.spacing = 8
         row.distribution = .fillEqually
@@ -402,6 +486,11 @@ final class GameViewController: UIViewController {
             status.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
             status.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
             status.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+
+            hud.topAnchor.constraint(equalTo: status.bottomAnchor, constant: 6),
+            hud.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            hud.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            hud.heightAnchor.constraint(equalToConstant: 26),
 
             crosshair.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             crosshair.centerYAnchor.constraint(equalTo: view.centerYAnchor),
@@ -449,6 +538,84 @@ final class GameViewController: UIViewController {
         arView.session.delegate = self
         arView.scene.addAnchor(cameraAnchor)
         runSession(initialMap: nil)
+        startFrameUpdates()
+    }
+
+    // MARK: 逐帧动画
+
+    private func startFrameUpdates() {
+        guard frameSub == nil else { return }
+        frameSub = arView.scene.subscribe(to: SceneEvents.Update.self) { [weak self] event in
+            self?.frameUpdate(dt: Float(event.deltaTime))
+        }
+    }
+
+    private func frameUpdate(dt: Float) {
+        // 唱盘旋转
+        if dt > 0, !turntableByID.isEmpty {
+            let delta = simd_quatf(angle: dt * 5.5, axis: SIMD3<Float>(0, 1, 0))
+            for (_, disc) in turntableByID {
+                disc.orientation = simd_mul(delta, disc.orientation)
+            }
+        }
+
+        // 八音盒显形 / 隐身的缩放过渡
+        for (uuid, model) in boxModels {
+            let target = boxTargetScale[uuid] ?? 0.001
+            let cur = model.scale.x
+            if abs(target - cur) > 0.001 {
+                let next = cur + (target - cur) * min(1.0, dt * 11.0)
+                model.scale = SIMD3<Float>(repeating: next)
+            }
+        }
+
+        // 距离逻辑节流到约 10Hz
+        tickAccum += dt
+        if tickAccum >= 0.1 {
+            tickAccum = 0
+            tick()
+        }
+    }
+
+    // MARK: 音效
+
+    private func playSFX(_ kind: MusicSynth.Sfx) {
+        do {
+            let url = try MusicSynth.shared.sfxURL(kind)
+            let res = try AudioFileResource.load(
+                contentsOf: url,
+                withName: "sfx\(kind.rawValue)",
+                inputMode: .nonSpatial,
+                loadingStrategy: .preload
+            )
+            cameraAnchor.playAudio(res)
+        } catch {
+            // 音效失败不影响主流程
+        }
+    }
+
+    // MARK: 准星与 HUD
+
+    private func updateCrosshair(active: Bool) {
+        guard active != crosshairActive else { return }
+        crosshairActive = active
+        crosshair.backgroundColor = active
+            ? UIColor.systemTeal
+            : UIColor.white.withAlphaComponent(0.75)
+        crosshair.transform = active
+            ? CGAffineTransform(scaleX: 2.2, y: 2.2)
+            : .identity
+    }
+
+    private var lastHUDText = ""
+    private func updateHUD() {
+        let rec = placed.filter { $0.kind == "record" }.count
+        let box = placed.filter { $0.kind == "musicbox" }.count
+        let text = "房间内 唱片 \(rec) 张 ｜ 八音盒 \(box) 个 ｜ 已找到 \(collectedBoxes)"
+        if text != lastHUDText {
+            lastHUDText = text
+            hud.text = text
+        }
     }
 
     private func runSession(initialMap: ARWorldMap?) {
@@ -551,6 +718,7 @@ final class GameViewController: UIViewController {
             return
         }
 
+        playSFX(.deny)
         status.text = "附近没有可交互的物件"
     }
 
@@ -625,18 +793,11 @@ final class GameViewController: UIViewController {
         collectedBoxes += 1
 
         let remaining = placed.filter { $0.kind == "musicbox" }.count
+        playSFX(.collect)
         if remaining == 0 {
             status.text = "🎉 全部八音盒都找到了！（共 \(collectedBoxes) 个）"
         } else {
             status.text = "找到 1 个八音盒，还剩 \(remaining) 个"
-        }
-    }
-
-    /// 每 0.25 秒检查一次距离，决定八音盒显形还是隐身
-    private func startTickTimer() {
-        guard tickTimer == nil else { return }
-        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            self?.tick()
         }
     }
 
@@ -645,8 +806,9 @@ final class GameViewController: UIViewController {
         let c = frame.camera.transform.columns.3
         let cameraPos = SIMD3<Float>(c.x, c.y, c.z)
         let now = Date()
+        var nearestInteract: Float = 999
 
-        for (uuid, model) in boxModels {
+        for (uuid, _) in boxModels {
             guard let spec = specByID[uuid] else { continue }
             let d = simd_distance(cameraPos, SIMD3<Float>(spec.x, spec.y, spec.z))
             let controller = boxControllers[uuid]
@@ -671,13 +833,27 @@ final class GameViewController: UIViewController {
                 }
             }
 
-            // 显形半径 2.2 米
+            // 显形半径 2.2 米，用缩放过渡代替硬开关
             let reveal = d < 2.2
-            if boxRevealed[uuid] != reveal {
-                boxRevealed[uuid] = reveal
-                model.isEnabled = reveal
+            boxRevealed[uuid] = reveal
+            boxTargetScale[uuid] = reveal ? 1.0 : 0.001
+            if d < 0.9 { nearestInteract = min(nearestInteract, d) }
+        }
+
+        // 准星：附近有可交互物就点亮
+        for spec in placed where spec.kind == "record" {
+            let d = simd_distance(cameraPos, SIMD3<Float>(spec.x, spec.y, spec.z))
+            if d < 1.5 { nearestInteract = min(nearestInteract, d) }
+        }
+        if holdingMelody != nil {
+            for spec in placed where spec.kind == "gramophone" {
+                let d = simd_distance(cameraPos, SIMD3<Float>(spec.x, spec.y, spec.z))
+                if d < 2.0 { nearestInteract = min(nearestInteract, d) }
             }
         }
+
+        updateCrosshair(active: nearestInteract < 900)
+        updateHUD()
     }
 
     /// 创建 ARAnchor 并交给 session —— 锚点会自动进入世界地图
@@ -711,14 +887,19 @@ final class GameViewController: UIViewController {
         entityAnchors[anchor.identifier] = anchorEntity
         arAnchors[anchor.identifier] = anchor
 
-        // 八音盒：隐身 + 起播 + 启动节拍器
+        // 留声机：找到唱盘，交给逐帧旋转
+        if spec.kind == "gramophone", let disc = model.findEntity(named: "turntable") {
+            turntableByID[anchor.identifier] = disc
+        }
+
+        // 八音盒：从极小开始（隐身）+ 起播
         if spec.kind == "musicbox" {
-            model.isEnabled = false
+            model.scale = SIMD3<Float>(repeating: 0.001)
             boxModels[anchor.identifier] = model
             boxRevealed[anchor.identifier] = false
             boxAudible[anchor.identifier] = false
+            boxTargetScale[anchor.identifier] = 0.001
             startBoxAudio(uuid: anchor.identifier, anchorEntity: anchorEntity)
-            startTickTimer()
         }
     }
 
@@ -726,6 +907,7 @@ final class GameViewController: UIViewController {
 
     private func pickUpRecord(spec: PlacedObject) {
         if holdingMelody != nil {
+            playSFX(.deny)
             status.text = "手上已经有一张唱片了"
             return
         }
@@ -750,6 +932,7 @@ final class GameViewController: UIViewController {
         holdingMelody = spec.melodyIndex
 
         status.text = "已拾取唱片（第 \(spec.melodyIndex + 1) 首）。走到留声机旁点它。"
+        playSFX(.pickup)
     }
 
     private func putOnGramophone(spec: PlacedObject, melodyIndex: Int) {
@@ -767,6 +950,7 @@ final class GameViewController: UIViewController {
         anchorEntity.addChild(disc)
 
         playMelody(on: anchorEntity, index: melodyIndex)
+        playSFX(.place)
     }
 
     private func playMelody(on anchor: AnchorEntity, index: Int) {
@@ -899,13 +1083,13 @@ final class GameViewController: UIViewController {
     }
 
     private func clearAll(silent: Bool = false) {
-        tickTimer?.invalidate()
-        tickTimer = nil
         boxControllers.removeAll()
         boxModels.removeAll()
         boxRevealed.removeAll()
         boxAudible.removeAll()
         boxRestartAt.removeAll()
+        boxTargetScale.removeAll()
+        turntableByID.removeAll()
         collectedBoxes = 0
 
         for (_, anchorEntity) in entityAnchors {
