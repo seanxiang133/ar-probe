@@ -46,6 +46,20 @@ final class GameViewController: UIViewController {
     private var boxModels: [UUID: Entity] = [:]
     private var boxTargetScale: [UUID: Float] = [:]
     private var recordEntities: [UUID: Entity] = [:]
+
+    // 特效
+    private struct Particle {
+        let anchor: AnchorEntity
+        let entity: Entity
+        var age: Float
+        let life: Float
+        var velocity: SIMD3<Float>
+        let spin: Float
+    }
+    private var particles: [Particle] = []
+    private var staffRings: [Entity] = []
+    private var sparksAccum: Float = 0
+    private var rays: [Entity] = []
     private var boxAudible: [UUID: Bool] = [:]
     private var boxRestartAt: [UUID: Date] = [:]
     private var collectedBoxes = 0
@@ -407,8 +421,48 @@ final class GameViewController: UIViewController {
             }
         }
 
-        // 八音盒缩放
-        for (uuid, model) in boxModels {
+        // ---- 特效 ----
+        let playing = playingID != nil
+
+        // 五线谱：交替旋转 + 起伏 + 呼吸
+        if !staffRings.isEmpty {
+            for (i, ring) in staffRings.enumerated() {
+                let idx = Float(i)
+                let dir: Float = i % 2 == 0 ? 1 : -1
+                if dt > 0 {
+                    let d = simd_quatf(angle: dt * (0.20 + idx * 0.05) * dir,
+                                       axis: SIMD3<Float>(0, 1, 0))
+                    ring.orientation = simd_mul(d, ring.orientation)
+                }
+                ring.position.y = 0.008 + sin((timeAccum + idx * 0.7) * 1.1) * 0.02
+                let s: Float = playing ? (1.0 + 0.025 * sin(timeAccum * 2.0 + idx)) : 0.88
+                ring.scale = SIMD3<Float>(repeating: s)
+            }
+        }
+
+        // 光柱：只在播放时出现并缓慢旋转
+        if !rays.isEmpty {
+            let spin = simd_quatf(angle: dt * 0.7, axis: SIMD3<Float>(0, 1, 0))
+            for ray in rays {
+                ray.isEnabled = playing
+                if playing, dt > 0 {
+                    ray.orientation = simd_mul(spin, ray.orientation)
+                }
+            }
+        }
+
+        // 星尘
+        if playing, let gid = gramophoneID, let gAnchor = entityAnchors[gid] {
+            sparksAccum += dt
+            if sparksAccum > 0.09 {
+                sparksAccum = 0
+                spawnSpark(around: gAnchor,
+                           color: currentMelody.map { Palette.recordColors[$0 % 3] } ?? Palette.teal)
+            }
+        }
+        updateParticles(dt: dt)
+
+        // 八音盒缩放        for (uuid, model) in boxModels {
             let target = boxTargetScale[uuid] ?? 0.001
             let cur = model.scale.x
             if abs(target - cur) > 0.001 {
@@ -532,8 +586,75 @@ final class GameViewController: UIViewController {
         crosshair.transform = active ? CGAffineTransform(scaleX: 2.2, y: 2.2) : .identity
     }
 
-    private func updateHUD() {
-        let rec = placed.filter { $0.kind == "record" }.count
+    // MARK: 粒子
+
+    private func spawnSpark(around anchor: Entity, color: UIColor) {
+        guard particles.count < 140 else { return }
+        let a = Float.random(in: 0...(2 * .pi))
+        let r = Float.random(in: 0.40...0.88)
+        var p = anchor.position(relativeTo: nil)
+        p.x += r * cos(a)
+        p.z += r * sin(a)
+        p.y += Float.random(in: 0.01...0.08)
+
+        let holder = AnchorEntity(world: p)
+        let e = Effects.spark(color: color, size: Float.random(in: 0.008...0.018))
+        holder.addChild(e)
+        arView.scene.addAnchor(holder)
+
+        particles.append(Particle(
+            anchor: holder, entity: e, age: 0,
+            life: Float.random(in: 1.4...2.6),
+            velocity: SIMD3<Float>(Float.random(in: -0.06...0.06),
+                                   Float.random(in: 0.18...0.38),
+                                   Float.random(in: -0.06...0.06)),
+            spin: Float.random(in: -2...2)))
+    }
+
+    private func burst(at pos: SIMD3<Float>, color: UIColor, count: Int = 20) {
+        for _ in 0..<count {
+            guard particles.count < 170 else { return }
+            let a = Float.random(in: 0...(2 * .pi))
+            let v = Float.random(in: 0.5...1.2)
+            let holder = AnchorEntity(world: pos)
+            let e = Effects.spark(color: color, size: Float.random(in: 0.010...0.022))
+            holder.addChild(e)
+            arView.scene.addAnchor(holder)
+            particles.append(Particle(
+                anchor: holder, entity: e, age: 0,
+                life: Float.random(in: 0.6...1.2),
+                velocity: SIMD3<Float>(v * cos(a), Float.random(in: 0.2...0.9), v * sin(a)),
+                spin: Float.random(in: -4...4)))
+        }
+    }
+
+    private func updateParticles(dt: Float) {
+        guard !particles.isEmpty else { return }
+        var i = particles.count - 1
+        while i >= 0 {
+            var p = particles[i]
+            p.age += dt
+            let t = p.age / p.life
+            if t >= 1 {
+                arView.scene.removeAnchor(p.anchor)
+                particles.remove(at: i)
+                i -= 1
+                continue
+            }
+            p.velocity.y -= dt * 0.35
+            p.anchor.position += p.velocity * dt
+            let s = max(0.001, 1.0 - t)
+            p.entity.scale = SIMD3<Float>(repeating: s)
+            if dt > 0 {
+                let d = simd_quatf(angle: dt * p.spin, axis: SIMD3<Float>(0, 1, 0))
+                p.entity.orientation = simd_mul(d, p.entity.orientation)
+            }
+            particles[i] = p
+            i -= 1
+        }
+    }
+
+    private func updateHUD() {        let rec = placed.filter { $0.kind == "record" }.count
         let box = placed.filter { $0.kind == "musicbox" }.count
         let play = playingID == nil ? "静音" : "播放中"
         let text = "房间 \(rec) 张唱片 · \(box) 个八音盒 ｜ 袋中 \(collected.count) 张 ｜ \(play)"
@@ -681,6 +802,30 @@ final class GameViewController: UIViewController {
             model.addChild(ring)
             ringEntity = ring
 
+            // 五线谱：5 条同心发光环
+            let baseRadius: Float = 0.46
+            for i in 0..<5 {
+                let r = baseRadius + Float(i) * 0.085
+                let ring = Effects.ring(radius: r, tube: 0.006,
+                                        color: i % 2 == 0 ? Palette.teal : Palette.gold,
+                                        intensity: 1.5)
+                ring.position = SIMD3<Float>(0, 0.008, 0)
+                model.addChild(ring)
+                staffRings.append(ring)
+            }
+
+            // 光柱：喇叭周围一圈放射细杆
+            for i in 0..<8 {
+                let a = Float(i) / 8.0 * 2 * .pi
+                let ray = Effects.ray(length: 0.42, radius: 0.008,
+                                      color: Palette.teal)
+                ray.position = SIMD3<Float>(0.30 * cos(a), 1.18, 0.30 * sin(a))
+                ray.orientation = simd_quatf(angle: 0.6, axis: SIMD3<Float>(cos(a), 0, sin(a)))
+                ray.isEnabled = false
+                model.addChild(ray)
+                rays.append(ray)
+            }
+
             // 恢复上次播放中的唱片
             if let pid = playingID, let rec = collected.first(where: { $0.id == pid }) {
                 playRecord(rec, on: anchorEntity)
@@ -704,6 +849,7 @@ final class GameViewController: UIViewController {
 
     private func pickUpRecord(spec: PlacedObject) {
         guard let uuid = UUID(uuidString: spec.id) else { return }
+        let burstPos = entityAnchors[uuid]?.position(relativeTo: nil) ?? SIMD3<Float>(0, 0, 0)
 
         if let ea = entityAnchors[uuid] { arView.scene.removeAnchor(ea) }
         if let aa = arAnchors[uuid] { arView.session.remove(anchor: aa) }
@@ -713,6 +859,7 @@ final class GameViewController: UIViewController {
         placed.removeAll { $0.id == spec.id }
 
         recordEntities.removeValue(forKey: uuid)
+        burst(at: burstPos, color: Palette.recordColors[spec.melodyIndex % 3])
         collected.append(OwnedRecord(id: UUID().uuidString, melody: spec.melodyIndex))
         rebuildInventory()
         playSFX(.pickup)
@@ -883,6 +1030,12 @@ final class GameViewController: UIViewController {
         arAnchors.removeAll()
         specByID.removeAll()
         placed.removeAll()
+
+        for p in particles { arView.scene.removeAnchor(p.anchor) }
+        particles.removeAll()
+        staffRings.removeAll()
+        rays.removeAll()
+        sparksAccum = 0
 
         recordEntities.removeAll()
         boxControllers.removeAll()
