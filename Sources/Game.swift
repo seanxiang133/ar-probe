@@ -1,4 +1,4 @@
-// 主控制器：空间锚定 + 唱片袋 + 留声机播放状态 + 音符特效
+﻿// 主控制器：空间锚定 + 唱片袋 + 留声机播放状态 + 音符特效
 
 import UIKit
 import ARKit
@@ -45,6 +45,7 @@ final class GameViewController: UIViewController {
     private var boxControllers: [UUID: AudioPlaybackController] = [:]
     private var boxModels: [UUID: Entity] = [:]
     private var boxTargetScale: [UUID: Float] = [:]
+    private var recordEntities: [UUID: Entity] = [:]
     private var boxAudible: [UUID: Bool] = [:]
     private var boxRestartAt: [UUID: Date] = [:]
     private var collectedBoxes = 0
@@ -295,7 +296,7 @@ final class GameViewController: UIViewController {
 
         // 唱片落到唱盘上
         let disc = SceneBuilder.makeRecord(melodyIndex: rec.melody, floating: false)
-        disc.scale = SIMD3<Float>(repeating: 0.92)
+        disc.scale = SIMD3<Float>(repeating: 1.0)
         disc.position = SIMD3<Float>(0, 0.4905, 0)
         gAnchor.addChild(disc)
         recordOnDisc = disc
@@ -394,6 +395,17 @@ final class GameViewController: UIViewController {
             }
         }
         updateNotes(dt: dt)
+
+        // 房间里的唱片：缓慢上下浮动 + 缓慢自转
+        for (uuid, ent) in recordEntities {
+            let phase = Float(abs(uuid.hashValue % 628)) / 100.0
+            ent.position.y = SceneBuilder.recordFloatHeight
+                + sin((timeAccum + phase) * 0.9) * 0.06
+            if dt > 0 {
+                let delta = simd_quatf(angle: dt * 0.5, axis: SIMD3<Float>(0, 1, 0))
+                ent.orientation = simd_mul(delta, ent.orientation)
+            }
+        }
 
         // 八音盒缩放
         for (uuid, model) in boxModels {
@@ -575,7 +587,7 @@ final class GameViewController: UIViewController {
         let nearestRecord = placed
             .filter { $0.kind == "record" }
             .map { (spec: $0, dist: simd_distance(cameraPos, SIMD3<Float>($0.x, $0.y, $0.z))) }
-            .filter { $0.dist < 1.5 }
+            .filter { $0.dist < 2.2 }
             .min { $0.dist < $1.dist }
 
         let nearestBox = placed
@@ -675,6 +687,10 @@ final class GameViewController: UIViewController {
             }
         }
 
+        if spec.kind == "record" {
+            recordEntities[anchor.identifier] = model
+        }
+
         if spec.kind == "musicbox" {
             model.scale = SIMD3<Float>(repeating: 0.001)
             boxModels[anchor.identifier] = model
@@ -696,6 +712,7 @@ final class GameViewController: UIViewController {
         specByID.removeValue(forKey: uuid)
         placed.removeAll { $0.id == spec.id }
 
+        recordEntities.removeValue(forKey: uuid)
         collected.append(OwnedRecord(id: UUID().uuidString, melody: spec.melodyIndex))
         rebuildInventory()
         playSFX(.pickup)
@@ -867,6 +884,7 @@ final class GameViewController: UIViewController {
         specByID.removeAll()
         placed.removeAll()
 
+        recordEntities.removeAll()
         boxControllers.removeAll()
         boxModels.removeAll()
         boxAudible.removeAll()

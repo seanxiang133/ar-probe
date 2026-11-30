@@ -339,13 +339,15 @@ enum SceneBuilder {
         for c in e.children { tint(c, m) }
     }
 
+    /// 房间里悬浮唱片的基准高度
+    static let recordFloatHeight: Float = 0.5
+
     static func makeRecord(melodyIndex: Int, floating: Bool = true) -> Entity {
-        // 优先用 HD 唱片模型（已从留声机中分离），按曲目染色
-        if let hd = loadAsset("record") {
-            let color = Palette.recordColors[melodyIndex % Palette.recordColors.count]
-            tint(hd, Palette.material(color, metallic: 0.45, roughness: 0.16))
+        // HD 唱片模型（已从留声机分离，含标签与星饰），按曲目分三种颜色
+        let idx = melodyIndex % 3
+        if let hd = loadAsset("record_\(idx)") ?? loadAsset("record") {
             if floating {
-                hd.position = SIMD3<Float>(0, 0.09, 0)
+                hd.position = SIMD3<Float>(0, recordFloatHeight, 0)
             }
             return hd
         }
