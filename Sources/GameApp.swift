@@ -15,6 +15,7 @@ import SwiftUI
 import UIKit
 import ARKit
 import RealityKit
+import simd
 
 // MARK: - App 入口
 
@@ -194,7 +195,7 @@ enum SceneBuilder {
         let color = recordColors[melodyIndex % recordColors.count]
 
         let body = ModelEntity(
-            mesh: .generateCylinder(height: 0.010, radius: 0.075),
+            mesh: .generateCylinder(height: 0.012, radius: 0.095),
             materials: [SimpleMaterial(color: color, isMetallic: true)]
         )
         body.position = SIMD3<Float>(0, 0, 0)
@@ -202,7 +203,7 @@ enum SceneBuilder {
 
         // 中心孔位的小圆点，视觉上更像唱片
         let hole = ModelEntity(
-            mesh: .generateCylinder(height: 0.012, radius: 0.014),
+            mesh: .generateCylinder(height: 0.014, radius: 0.018),
             materials: [SimpleMaterial(color: UIColor(white: 0.15, alpha: 1), isMetallic: false)]
         )
         hole.position = SIMD3<Float>(0, 0.001, 0)
@@ -210,10 +211,10 @@ enum SceneBuilder {
 
         // 光环，方便在房间里找到
         let glow = ModelEntity(
-            mesh: .generateCylinder(height: 0.002, radius: 0.115),
+            mesh: .generateCylinder(height: 0.002, radius: 0.145),
             materials: [SimpleMaterial(color: color.withAlphaComponent(0.35), isMetallic: false)]
         )
-        glow.position = SIMD3<Float>(0, -0.006, 0)
+        glow.position = SIMD3<Float>(0, -0.008, 0)
         root.addChild(glow)
 
         return root
@@ -400,10 +401,38 @@ final class GameViewController: UIViewController {
             return
         }
 
-        // 3. 点了空地
-        if pending == nil && holdingMelody != nil {
-            status.text = "手上有一张唱片，把它拿到留声机那里"
+        // 3. 兜底：不依赖精确命中，按 3D 距离判定（走近就能交互）
+        guard let frame = arView.session.currentFrame else { return }
+        let c = frame.camera.transform.columns.3
+        let cameraPos = SIMD3<Float>(c.x, c.y, c.z)
+
+        // 3.1 手上有唱片，附近有留声机 → 放上去
+        if let melody = holdingMelody {
+            let nearest = placed
+                .filter { $0.kind == "gramophone" }
+                .map { (spec: $0, dist: simd_distance(cameraPos, SIMD3<Float>($0.x, $0.y, $0.z))) }
+                .filter { $0.dist < 2.0 }
+                .min { $0.dist < $1.dist }
+            if let hit = nearest {
+                putOnGramophone(spec: hit.spec, melodyIndex: melody)
+            } else {
+                status.text = "离留声机太远了，走近到 2 米内再点"
+            }
+            return
         }
+
+        // 3.2 附近有唱片 → 拾取最近那张
+        let nearestRecord = placed
+            .filter { $0.kind == "record" }
+            .map { (spec: $0, dist: simd_distance(cameraPos, SIMD3<Float>($0.x, $0.y, $0.z))) }
+            .filter { $0.dist < 1.5 }
+            .min { $0.dist < $1.dist }
+        if let hit = nearestRecord {
+            pickUpRecord(spec: hit.spec)
+            return
+        }
+
+        status.text = "附近没有可交互的物件：唱片要走近到 1.5 米内"
     }
 
     private func firstPlaneHit(at point: CGPoint) -> SIMD3<Float>? {
@@ -422,7 +451,9 @@ final class GameViewController: UIViewController {
         }
         let uid = addObject(kind: "gramophone", at: pos, melodyIndex: 0)
         if let anchor = objectAnchors[uid] {
-            anchor.addChild(SceneBuilder.makeGramophone())
+            let g = SceneBuilder.makeGramophone()
+            g.generateCollisionShapes(recursive: true)
+            anchor.addChild(g)
         }
         status.text = "留声机已放好。现在点「唱片」放几张唱片。"
     }
@@ -434,6 +465,7 @@ final class GameViewController: UIViewController {
         if let anchor = objectAnchors[uid] {
             let rec = SceneBuilder.makeRecord(melodyIndex: melody)
             rec.position = SIMD3<Float>(0, 0.09, 0)   // 稍微悬浮，好找
+            rec.generateCollisionShapes(recursive: true)
             anchor.addChild(rec)
         }
         status.text = "唱片 \(count + 1) 已放好（第 \(melody + 1) 首）。继续放或直接去试。"
@@ -581,10 +613,13 @@ final class GameViewController: UIViewController {
             for obj in placed {
                 let anchor = AnchorEntity(world: SIMD3<Float>(obj.x, obj.y, obj.z))
                 if obj.kind == "gramophone" {
-                    anchor.addChild(SceneBuilder.makeGramophone())
+                    let g = SceneBuilder.makeGramophone()
+                    g.generateCollisionShapes(recursive: true)
+                    anchor.addChild(g)
                 } else {
                     let rec = SceneBuilder.makeRecord(melodyIndex: obj.melodyIndex)
                     rec.position = SIMD3<Float>(0, 0.09, 0)
+                    rec.generateCollisionShapes(recursive: true)
                     anchor.addChild(rec)
                 }
                 arView.scene.addAnchor(anchor)
