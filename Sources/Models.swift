@@ -1,4 +1,4 @@
-// 数据模型 + 卡通风格程序化几何
+// 数据模型 + 程序化几何（车削体 / 环面 / PBR 材质）
 
 import UIKit
 import RealityKit
@@ -31,26 +31,144 @@ struct SceneSpec: Codable {
 
 enum Palette {
     static let cream      = UIColor(red: 0.99, green: 0.96, blue: 0.90, alpha: 1)
-    static let gold       = UIColor(red: 1.00, green: 0.84, blue: 0.46, alpha: 1)
-    static let roseGold   = UIColor(red: 0.96, green: 0.72, blue: 0.55, alpha: 1)
+    static let gold       = UIColor(red: 1.00, green: 0.82, blue: 0.40, alpha: 1)
+    static let roseGold   = UIColor(red: 0.96, green: 0.68, blue: 0.50, alpha: 1)
     static let navy       = UIColor(red: 0.22, green: 0.25, blue: 0.40, alpha: 1)
-    static let charcoal   = UIColor(red: 0.24, green: 0.24, blue: 0.28, alpha: 1)
+    static let charcoal   = UIColor(red: 0.22, green: 0.22, blue: 0.26, alpha: 1)
     static let lavender   = UIColor(red: 0.78, green: 0.72, blue: 0.99, alpha: 1)
-    static let skyBlue    = UIColor(red: 0.58, green: 0.72, blue: 0.99, alpha: 1)
+    static let skyBlue    = UIColor(red: 0.55, green: 0.70, blue: 0.99, alpha: 1)
     static let mint       = UIColor(red: 0.66, green: 0.93, blue: 0.83, alpha: 1)
     static let pink       = UIColor(red: 0.99, green: 0.76, blue: 0.80, alpha: 1)
     static let teal       = UIColor(red: 0.35, green: 0.85, blue: 0.82, alpha: 1)
-    static let ruby       = UIColor(red: 0.98, green: 0.46, blue: 0.45, alpha: 1)
+    static let ruby       = UIColor(red: 0.98, green: 0.42, blue: 0.42, alpha: 1)
     static let amber      = UIColor(red: 1.00, green: 0.72, blue: 0.28, alpha: 1)
     static let violet     = UIColor(red: 0.66, green: 0.50, blue: 0.96, alpha: 1)
 
     static let recordColors: [UIColor] = [ruby, skyBlue, violet]
 
-    static func base(_ c: UIColor) -> SimpleMaterial {
-        SimpleMaterial(color: c, isMetallic: false)
+    /// 卡通质感：高光强、金属度克制、粗糙度低
+    static func material(_ c: UIColor,
+                         metallic: Float = 0.15,
+                         roughness: Float = 0.32,
+                         emissive: UIColor? = nil) -> PhysicallyBasedMaterial {
+        var m = PhysicallyBasedMaterial()
+        m.baseColor = .init(tint: c)
+        m.metallic = .init(floatLiteral: metallic)
+        m.roughness = .init(floatLiteral: roughness)
+        m.clearcoat = .init(floatLiteral: 0.55)
+        m.clearcoatRoughness = .init(floatLiteral: 0.25)
+        if let e = emissive {
+            m.emissiveColor = .init(color: e)
+            m.emissiveIntensity = 1.4
+        }
+        return m
     }
-    static func metal(_ c: UIColor) -> SimpleMaterial {
-        SimpleMaterial(color: c, isMetallic: true)
+
+    static func metal(_ c: UIColor) -> PhysicallyBasedMaterial {
+        material(c, metallic: 0.85, roughness: 0.22)
+    }
+
+    static func gloss(_ c: UIColor) -> PhysicallyBasedMaterial {
+        material(c, metallic: 0.0, roughness: 0.25)
+    }
+}
+
+// MARK: - 自定义网格
+
+enum MeshFactory {
+
+    /// 车削体：把 (半径, 高度) 轮廓绕 Y 轴旋转
+    static func lathe(profile: [SIMD2<Float>], segments: Int = 64) -> MeshDescriptor? {
+        guard profile.count >= 2, segments >= 3 else { return nil }
+
+        var positions: [SIMD3<Float>] = []
+        var normals: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+
+        let n = profile.count
+
+        // 每个轮廓点的 2D 法线（在 r-y 平面内）
+        var norm2D: [SIMD2<Float>] = []
+        for k in 0..<n {
+            let a = profile[max(0, k - 1)]
+            let b = profile[min(n - 1, k + 1)]
+            let t = b - a
+            var nv = SIMD2<Float>(t.y, -t.x)
+            let len = simd_length(nv)
+            nv = len > 1e-6 ? nv / len : SIMD2<Float>(1, 0)
+            norm2D.append(nv)
+        }
+
+        for i in 0..<segments {
+            let ang = Float(i) / Float(segments) * 2 * .pi
+            let ca = cos(ang), sa = sin(ang)
+            for k in 0..<n {
+                let p = profile[k]
+                positions.append(SIMD3<Float>(p.x * ca, p.y, p.x * sa))
+                let nv = norm2D[k]
+                normals.append(simd_normalize(SIMD3<Float>(nv.x * ca, nv.y, nv.x * sa)))
+            }
+        }
+
+        for i in 0..<segments {
+            let j = (i + 1) % segments
+            for k in 0..<(n - 1) {
+                let a = UInt32(i * n + k)
+                let b = UInt32(i * n + k + 1)
+                let c = UInt32(j * n + k)
+                let d = UInt32(j * n + k + 1)
+                indices.append(contentsOf: [a, c, d, a, d, b])
+            }
+        }
+
+        var desc = MeshDescriptor(name: "lathe")
+        desc.positions = MeshBuffers.Positions(positions)
+        desc.normals = MeshBuffers.Normals(normals)
+        desc.primitives = .triangles(indices)
+        return desc
+    }
+
+    /// 环面（轴为 Y）
+    static func torus(R: Float, r: Float, segU: Int = 56, segV: Int = 16) -> MeshDescriptor? {
+        guard segU >= 3, segV >= 3, R > r, r > 0 else { return nil }
+
+        var positions: [SIMD3<Float>] = []
+        var normals: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+
+        for i in 0..<segU {
+            let u = Float(i) / Float(segU) * 2 * .pi
+            let cu = cos(u), su = sin(u)
+            for j in 0..<segV {
+                let v = Float(j) / Float(segV) * 2 * .pi
+                let cv = cos(v), sv = sin(v)
+                positions.append(SIMD3<Float>((R + r * cv) * cu, r * sv, (R + r * cv) * su))
+                normals.append(simd_normalize(SIMD3<Float>(cv * cu, sv, cv * su)))
+            }
+        }
+        for i in 0..<segU {
+            let i2 = (i + 1) % segU
+            for j in 0..<segV {
+                let j2 = (j + 1) % segV
+                let a = UInt32(i * segV + j)
+                let b = UInt32(i2 * segV + j)
+                let c = UInt32(i2 * segV + j2)
+                let d = UInt32(i * segV + j2)
+                indices.append(contentsOf: [a, b, c, a, c, d])
+            }
+        }
+
+        var desc = MeshDescriptor(name: "torus")
+        desc.positions = MeshBuffers.Positions(positions)
+        desc.normals = MeshBuffers.Normals(normals)
+        desc.primitives = .triangles(indices)
+        return desc
+    }
+
+    static func resource(_ descriptors: [MeshDescriptor?]) -> MeshResource? {
+        let list = descriptors.compactMap { $0 }
+        guard !list.isEmpty else { return nil }
+        return try? MeshResource.generate(from: list)
     }
 }
 
@@ -60,11 +178,10 @@ enum SceneBuilder {
 
     private static func box(_ w: Float, _ h: Float, _ d: Float, _ r: Float,
                             _ m: Material) -> ModelEntity {
-        let e = ModelEntity(
+        ModelEntity(
             mesh: .generateBox(width: w, height: h, depth: d, cornerRadius: r),
             materials: [m]
         )
-        return e
     }
 
     private static func cyl(_ h: Float, _ r: Float, _ m: Material) -> ModelEntity {
@@ -75,27 +192,37 @@ enum SceneBuilder {
         ModelEntity(mesh: .generateSphere(radius: r), materials: [m])
     }
 
+    private static func torusEntity(R: Float, r: Float, _ m: Material,
+                                    segU: Int = 56) -> ModelEntity? {
+        guard let mesh = MeshFactory.resource([MeshFactory.torus(R: R, r: r, segU: segU)]) else {
+            return nil
+        }
+        return ModelEntity(mesh: mesh, materials: [m])
+    }
+
     // MARK: 留声机
 
-    /// 返回整台留声机。子节点命名：
-    ///  "turntable" —— 唱盘（会转）
-    ///  "gramophoneHorn" —— 喇叭组（播放时发光）
-    ///  "gramophoneRing" —— 地面光环（播放时脉动）
     static func makeGramophone() -> Entity {
         let root = Entity()
         root.name = "gramophoneRoot"
 
-        // 底座（矮胖圆润）
-        let base = box(0.28, 0.13, 0.22, 0.055, Palette.metal(Palette.cream))
+        // 底座
+        let base = box(0.28, 0.13, 0.22, 0.055, Palette.material(Palette.cream, metallic: 0.05, roughness: 0.35))
         base.position = SIMD3<Float>(0, 0.075, 0)
         root.addChild(base)
 
         // 金色腰线
-        let belt = box(0.286, 0.016, 0.226, 0.055, Palette.metal(Palette.gold))
-        belt.position = SIMD3<Float>(0, 0.132, 0)
+        let belt = box(0.286, 0.014, 0.226, 0.055, Palette.metal(Palette.gold))
+        belt.position = SIMD3<Float>(0, 0.134, 0)
         root.addChild(belt)
 
-        // 四个小脚
+        // 底座装饰环
+        if let ring = torusEntity(R: 0.146, r: 0.007, Palette.metal(Palette.gold)) {
+            ring.position = SIMD3<Float>(0, 0.145, 0)
+            root.addChild(ring)
+        }
+
+        // 四颗小脚
         for (sx, sz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] as [(Float, Float)] {
             let foot = ball(0.020, Palette.metal(Palette.roseGold))
             foot.position = SIMD3<Float>(sx * 0.10, 0.020, sz * 0.078)
@@ -103,61 +230,77 @@ enum SceneBuilder {
         }
 
         // 唱盘
-        let disc = cyl(0.014, 0.098, Palette.base(Palette.charcoal))
-        disc.position = SIMD3<Float>(0, 0.148, 0)
+        let disc = cyl(0.014, 0.098, Palette.gloss(Palette.charcoal))
+        disc.position = SIMD3<Float>(0, 0.152, 0)
         disc.name = "turntable"
         root.addChild(disc)
 
         let label = cyl(0.016, 0.030, Palette.metal(Palette.gold))
-        label.position = SIMD3<Float>(0, 0.155, 0)
+        label.position = SIMD3<Float>(0, 0.159, 0)
         root.addChild(label)
 
-        // 立柱
+        // 立柱 + 柱头环
         let post = cyl(0.20, 0.016, Palette.metal(Palette.gold))
-        post.position = SIMD3<Float>(0.10, 0.24, 0)
+        post.position = SIMD3<Float>(0.10, 0.245, 0)
         root.addChild(post)
 
-        // 喇叭：原点放在锥尖（靠立柱顶端），整体朝右上方张开
+        if let cap = torusEntity(R: 0.023, r: 0.006, Palette.metal(Palette.gold), segU: 40) {
+            cap.position = SIMD3<Float>(0.10, 0.340, 0)
+            root.addChild(cap)
+        }
+
+        // 喇叭：车削体（外壁下行 → 卷边 → 内壁上行）
         let horn = Entity()
         horn.name = "gramophoneHorn"
-        horn.position = SIMD3<Float>(0.10, 0.325, 0)
+        horn.position = SIMD3<Float>(0.10, 0.335, 0)
         horn.orientation = simd_quatf(angle: 2.29, axis: SIMD3<Float>(0, 0, 1))
 
-        let cone = ModelEntity(
-            mesh: .generateCone(height: 0.26, radius: 0.135),
-            materials: [Palette.metal(Palette.skyBlue)]
-        )
-        cone.name = "hornCone"
-        cone.position = SIMD3<Float>(0, -0.13, 0)     // 锥心位于锥尖下方
-        horn.addChild(cone)
+        let profile: [SIMD2<Float>] = [
+            .init(0.020,  0.000), .init(0.038, -0.030), .init(0.060, -0.070),
+            .init(0.086, -0.120), .init(0.112, -0.172), .init(0.132, -0.218),
+            .init(0.142, -0.252), .init(0.136, -0.263),
+            .init(0.121, -0.256), .init(0.106, -0.212), .init(0.086, -0.166),
+            .init(0.062, -0.116), .init(0.040, -0.066), .init(0.020, -0.028)
+        ]
 
-        let lip = cyl(0.010, 0.140, Palette.metal(Palette.gold))
-        lip.position = SIMD3<Float>(0, -0.258, 0)     // 口沿卷边
-        horn.addChild(lip)
+        if let hornMesh = MeshFactory.resource([MeshFactory.lathe(profile: profile, segments: 72)]) {
+            let cone = ModelEntity(mesh: hornMesh, materials: [Palette.metal(Palette.skyBlue)])
+            cone.name = "hornCone"
+            horn.addChild(cone)
+        }
+
+        // 口沿卷边金环
+        if let lip = torusEntity(R: 0.139, r: 0.008, Palette.metal(Palette.gold), segU: 72) {
+            lip.position = SIMD3<Float>(0, -0.256, 0)
+            horn.addChild(lip)
+        }
 
         root.addChild(horn)
 
         // 摇柄
         let crank = cyl(0.06, 0.008, Palette.metal(Palette.gold))
-        crank.position = SIMD3<Float>(-0.15, 0.09, 0)
+        crank.position = SIMD3<Float>(-0.15, 0.10, 0)
         crank.orientation = simd_quatf(angle: .pi * 0.5, axis: SIMD3<Float>(0, 0, 1))
         root.addChild(crank)
 
         let knob = ball(0.015, Palette.metal(Palette.roseGold))
-        knob.position = SIMD3<Float>(-0.18, 0.09, 0)
+        knob.position = SIMD3<Float>(-0.18, 0.10, 0)
         root.addChild(knob)
 
-        // 地面光环（收敛一点，别抢主体）
-        let ring = cyl(0.003, 0.155, Palette.metal(Palette.teal.withAlphaComponent(0.55)))
+        // 地面光环
+        let ring = cyl(0.003, 0.155, Palette.material(Palette.teal.withAlphaComponent(0.55), metallic: 0, roughness: 0.5))
         ring.position = SIMD3<Float>(0, 0.002, 0)
         ring.name = "gramophoneRing"
         root.addChild(ring)
 
-        // 正面宝石
-        let frontGem = ball(0.026, Palette.metal(Palette.teal))
-        frontGem.scale = SIMD3<Float>(1.0, 1.2, 0.45)
-        frontGem.position = SIMD3<Float>(0, 0.08, 0.115)
-        root.addChild(frontGem)
+        // 正面宝石（双锥切面）
+        let gem = ModelEntity(
+            mesh: .generateSphere(radius: 0.026),
+            materials: [Palette.metal(Palette.teal)]
+        )
+        gem.scale = SIMD3<Float>(1.0, 1.2, 0.45)
+        gem.position = SIMD3<Float>(0, 0.082, 0.114)
+        root.addChild(gem)
 
         return root
     }
@@ -170,19 +313,18 @@ enum SceneBuilder {
 
         let color = Palette.recordColors[melodyIndex % Palette.recordColors.count]
 
-        let body = cyl(0.012, 0.095, Palette.metal(color))
+        let body = cyl(0.012, 0.095, Palette.material(color, metallic: 0.55, roughness: 0.18))
         root.addChild(body)
 
-        let label = cyl(0.014, 0.033, Palette.metal(Palette.cream))
+        let label = cyl(0.014, 0.033, Palette.material(Palette.cream, metallic: 0.1, roughness: 0.4))
         label.position = SIMD3<Float>(0, 0.002, 0)
         root.addChild(label)
 
-        let hole = cyl(0.016, 0.009, Palette.base(Palette.charcoal))
+        let hole = cyl(0.016, 0.009, Palette.gloss(Palette.charcoal))
         hole.position = SIMD3<Float>(0, 0.003, 0)
         root.addChild(hole)
 
-        // 光环下移，避免与盘面共面产生闪烁
-        let glow = cyl(0.002, 0.108, Palette.base(color.withAlphaComponent(0.30)))
+        let glow = cyl(0.002, 0.108, Palette.material(color.withAlphaComponent(0.30), metallic: 0, roughness: 0.6))
         glow.position = SIMD3<Float>(0, -0.020, 0)
         root.addChild(glow)
 
@@ -198,11 +340,11 @@ enum SceneBuilder {
         let root = Entity()
         root.name = "musicBoxRoot"
 
-        let body = box(0.15, 0.10, 0.13, 0.022, Palette.metal(Palette.lavender))
+        let body = box(0.15, 0.10, 0.13, 0.022, Palette.material(Palette.lavender, metallic: 0.08, roughness: 0.3))
         body.position = SIMD3<Float>(0, 0.05, 0)
         root.addChild(body)
 
-        // 箱口金边：四条边框，中间留空才能看见内部滚筒
+        // 箱口四条金边
         func rimBar(_ w: Float, _ d: Float, _ x: Float, _ z: Float) {
             let b = box(w, 0.014, d, 0.004, Palette.metal(Palette.gold))
             b.position = SIMD3<Float>(x, 0.101, z)
@@ -213,12 +355,19 @@ enum SceneBuilder {
         rimBar(0.012, 0.136, 0.072, 0)
         rimBar(0.012, 0.136, -0.072, 0)
 
-        // 盖子：绕后侧铰链向后翻开
+        // 箱体装饰环
+        if let band = torusEntity(R: 0.078, r: 0.006, Palette.metal(Palette.gold), segU: 48) {
+            band.scale = SIMD3<Float>(1.0, 1.0, 0.9)
+            band.position = SIMD3<Float>(0, 0.032, 0)
+            root.addChild(band)
+        }
+
+        // 盖子：绕后侧铰链翻开
         let hinge = Entity()
         hinge.position = SIMD3<Float>(0, 0.108, -0.066)
         hinge.orientation = simd_quatf(angle: -1.15, axis: SIMD3<Float>(1, 0, 0))
 
-        let lidPanel = box(0.15, 0.012, 0.13, 0.02, Palette.metal(Palette.lavender))
+        let lidPanel = box(0.15, 0.012, 0.13, 0.02, Palette.material(Palette.lavender, metallic: 0.08, roughness: 0.3))
         lidPanel.position = SIMD3<Float>(0, 0.006, 0.066)
         hinge.addChild(lidPanel)
 
@@ -244,29 +393,32 @@ enum SceneBuilder {
         knob.position = SIMD3<Float>(0.117, 0.055, 0)
         root.addChild(knob)
 
-        // 正面宝石（压扁贴面）
-        let gem = ball(0.022, Palette.metal(Palette.ruby))
+        // 正面宝石
+        let gem = ModelEntity(
+            mesh: .generateSphere(radius: 0.022),
+            materials: [Palette.metal(Palette.ruby)]
+        )
         gem.scale = SIMD3<Float>(1.0, 1.2, 0.4)
         gem.position = SIMD3<Float>(0, 0.052, 0.066)
         root.addChild(gem)
 
         // 光环
-        let ring = cyl(0.002, 0.135, Palette.base(Palette.amber.withAlphaComponent(0.25)))
+        let ring = cyl(0.002, 0.135, Palette.material(Palette.amber.withAlphaComponent(0.25), metallic: 0, roughness: 0.6))
         ring.position = SIMD3<Float>(0, 0.001, 0)
         root.addChild(ring)
 
         return root
     }
 
-    // MARK: 音符（飘动特效）
+    // MARK: 音符
 
     static func makeNote(color: UIColor) -> Entity {
         let root = Entity()
         root.name = "noteRoot"
 
-        let mat = Palette.metal(color)
+        let mat = Palette.material(color, metallic: 0.3, roughness: 0.3, emissive: color)
 
-        let head = ball(0.016, mat)
+        let head = ModelEntity(mesh: .generateSphere(radius: 0.016), materials: [mat])
         head.scale = SIMD3<Float>(1.25, 0.9, 1.0)
         root.addChild(head)
 
