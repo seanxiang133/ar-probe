@@ -47,7 +47,10 @@ final class MusicSynth {
         [(523.25, 0.22), (587.33, 0.22), (659.25, 0.22), (783.99, 0.44),
          (659.25, 0.22), (587.33, 0.22), (523.25, 0.44)],
         [(196.00, 0.55), (233.08, 0.55), (261.63, 0.55), (311.13, 0.55),
-         (261.63, 1.10)]
+         (261.63, 1.10)],
+        // 3：八音盒专用的清脆琶音（循环用）
+        [(783.99, 0.28), (659.25, 0.28), (523.25, 0.28), (587.33, 0.28),
+         (659.25, 0.28), (523.25, 0.56), (0.0, 0.30)]
     ]
 
     func wavURL(for index: Int) throws -> URL {
@@ -62,7 +65,7 @@ final class MusicSynth {
 
         let melody = melodies[index % melodies.count]
         let sampleRate = 44_100
-        var samples: [Float] = []
+        var loopSamples: [Float] = []
 
         for (freq, dur) in melody {
             let count = Int(Double(sampleRate) * dur)
@@ -77,9 +80,17 @@ final class MusicSynth {
                 if Double(i) < attack { env = Double(i) / attack }
                 let remaining = Double(count - i)
                 if remaining < release { env *= remaining / release }
-                samples.append(Float(v * env * 0.22))
+                loopSamples.append(Float(v * env * 0.22))
             }
-            samples.append(contentsOf: Array(repeating: 0, count: Int(Double(sampleRate) * 0.05)))
+            loopSamples.append(contentsOf: Array(repeating: 0, count: Int(Double(sampleRate) * 0.05)))
+        }
+
+        // 八音盒的曲子重复 8 遍，做成约 20 秒的循环，减少重播次数
+        let repeats = (index == 3) ? 8 : 1
+        var samples: [Float] = []
+        samples.reserveCapacity(loopSamples.count * repeats)
+        for _ in 0..<repeats {
+            samples.append(contentsOf: loopSamples)
         }
 
         let data = MusicSynth.makeWAV(samples: samples, sampleRate: sampleRate)
@@ -214,11 +225,54 @@ enum SceneBuilder {
         return root
     }
 
+    /// 八音盒：小木箱 + 摇柄 + 微弱光环
+    static func makeMusicBox() -> Entity {
+        let root = Entity()
+        root.name = "musicBoxRoot"
+
+        let wood = SimpleMaterial(color: UIColor(red: 0.55, green: 0.36, blue: 0.22, alpha: 1), isMetallic: false)
+        let gold = SimpleMaterial(color: UIColor(red: 0.90, green: 0.78, blue: 0.45, alpha: 1), isMetallic: true)
+
+        let body = ModelEntity(
+            mesh: .generateBox(width: 0.13, height: 0.08, depth: 0.13, cornerRadius: 0.008),
+            materials: [wood]
+        )
+        body.position = SIMD3<Float>(0, 0.04, 0)
+        root.addChild(body)
+
+        let lid = ModelEntity(
+            mesh: .generateBox(width: 0.135, height: 0.012, depth: 0.135, cornerRadius: 0.004),
+            materials: [gold]
+        )
+        lid.position = SIMD3<Float>(0, 0.086, 0)
+        root.addChild(lid)
+
+        let crank = ModelEntity(
+            mesh: .generateCylinder(height: 0.05, radius: 0.006),
+            materials: [gold]
+        )
+        crank.position = SIMD3<Float>(0.085, 0.05, 0)
+        crank.orientation = simd_quatf(angle: .pi * 0.5, axis: SIMD3<Float>(0, 0, 1))
+        root.addChild(crank)
+
+        let glow = ModelEntity(
+            mesh: .generateCylinder(height: 0.002, radius: 0.16),
+            materials: [SimpleMaterial(color: UIColor.systemYellow.withAlphaComponent(0.30), isMetallic: false)]
+        )
+        glow.position = SIMD3<Float>(0, 0.001, 0)
+        root.addChild(glow)
+
+        return root
+    }
+
     /// 根据存档里的 kind 生成对应模型
     static func make(for spec: PlacedObject) -> Entity {
-        if spec.kind == "gramophone" {
+        switch spec.kind {
+        case "gramophone":
             return makeGramophone()
-        } else {
+        case "musicbox":
+            return makeMusicBox()
+        default:
             let rec = makeRecord(melodyIndex: spec.melodyIndex)
             rec.position = SIMD3<Float>(0, 0.09, 0)   // 稍微悬浮，好找
             return rec
@@ -230,7 +284,7 @@ enum SceneBuilder {
 
 final class GameViewController: UIViewController {
 
-    private enum Pending { case gramophone, record }
+    private enum Pending { case gramophone, record, musicBox }
 
     private let arView = ARView(frame: .zero)
     private let status = UILabel()
@@ -248,6 +302,14 @@ final class GameViewController: UIViewController {
 
     private let cameraAnchor = AnchorEntity(.camera)
     private var heldEntity: Entity?
+
+    // 八音盒专用
+    private var boxControllers: [UUID: AudioPlaybackController] = [:]
+    private var boxModels: [UUID: Entity] = [:]
+    private var boxRevealed: [UUID: Bool] = [:]
+    private var tickTimer: Timer?
+    private var boxLoopTimer: Timer?
+    private var collectedBoxes = 0
 
     private var restoreFallbackScheduled = false
 
@@ -331,6 +393,10 @@ final class GameViewController: UIViewController {
             self?.pending = .record
             self?.status.text = "点桌面放一张唱片"
         }
+        addButton("八音盒") { [weak self] in
+            self?.pending = .musicBox
+            self?.status.text = "点桌面放一个八音盒（最多 8 个，越分散越好玩）"
+        }
         addButton("保存") { [weak self] in self?.saveScene() }
         addButton("清空") { [weak self] in self?.clearAll() }
     }
@@ -387,6 +453,7 @@ final class GameViewController: UIViewController {
             switch mode {
             case .gramophone: placeGramophone(transform: hit)
             case .record:     placeRecord(transform: hit)
+            case .musicBox:   placeMusicBox(transform: hit)
             }
             pending = nil
             return
@@ -394,12 +461,17 @@ final class GameViewController: UIViewController {
 
         if let hitEntity = arView.entity(at: point), let id = objectID(for: hitEntity),
            let spec = specByID[id] {
-            if spec.kind == "record" {
+            switch spec.kind {
+            case "record":
                 pickUpRecord(spec: spec)
-            } else if let melody = holdingMelody {
-                putOnGramophone(spec: spec, melodyIndex: melody)
-            } else {
-                status.text = "手上没有唱片 —— 先去找一张"
+            case "musicbox":
+                collectBox(spec: spec)
+            default:
+                if let melody = holdingMelody {
+                    putOnGramophone(spec: spec, melodyIndex: melody)
+                } else {
+                    status.text = "手上没有唱片 —— 先去找一张"
+                }
             }
             return
         }
@@ -428,12 +500,27 @@ final class GameViewController: UIViewController {
             .map { (spec: $0, dist: simd_distance(cameraPos, SIMD3<Float>($0.x, $0.y, $0.z))) }
             .filter { $0.dist < 1.5 }
             .min { $0.dist < $1.dist }
-        if let hit = nearestRecord {
-            pickUpRecord(spec: hit.spec)
+
+        let nearestBox = placed
+            .filter { $0.kind == "musicbox" }
+            .map { (spec: $0, dist: simd_distance(cameraPos, SIMD3<Float>($0.x, $0.y, $0.z))) }
+            .filter { $0.dist < 1.2 }
+            .min { $0.dist < $1.dist }
+
+        if let box = nearestBox, let rec = nearestRecord {
+            if box.dist <= rec.dist { collectBox(spec: box.spec) } else { pickUpRecord(spec: rec.spec) }
+            return
+        }
+        if let box = nearestBox {
+            collectBox(spec: box.spec)
+            return
+        }
+        if let rec = nearestRecord {
+            pickUpRecord(spec: rec.spec)
             return
         }
 
-        status.text = "附近没有可交互的物件：唱片要走近到 1.5 米内"
+        status.text = "附近没有可交互的物件"
     }
 
     private func firstPlaneHit(at point: CGPoint) -> simd_float4x4? {
@@ -457,6 +544,83 @@ final class GameViewController: UIViewController {
         let melody = count % 3
         addAnchorEntity(kind: "record", transform: transform, melodyIndex: melody)
         status.text = "唱片 \(count + 1) 已放好（第 \(melody + 1) 首）。"
+    }
+
+    private func placeMusicBox(transform: simd_float4x4) {
+        let count = placed.filter { $0.kind == "musicbox" }.count
+        if count >= 8 {
+            status.text = "已经有 8 个八音盒了"
+            return
+        }
+        addAnchorEntity(kind: "musicbox", transform: transform, melodyIndex: 3)
+        status.text = "八音盒 \(count + 1)/8 已放好 —— 它是隐身的，只能靠听"
+    }
+
+    // MARK: 八音盒
+
+    private func startBoxAudio(uuid: UUID, anchorEntity: AnchorEntity) {
+        do {
+            let url = try MusicSynth.shared.wavURL(for: 3)
+            let resource = try AudioFileResource.load(
+                contentsOf: url,
+                withName: "melody3",
+                inputMode: .spatial,
+                loadingStrategy: .preload
+            )
+            boxControllers[uuid] = anchorEntity.playAudio(resource)
+        } catch {
+            status.text = "❌ 八音盒音频加载失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func collectBox(spec: PlacedObject) {
+        guard let uuid = UUID(uuidString: spec.id) else { return }
+
+        if let entityAnchor = entityAnchors[uuid] {
+            arView.scene.removeAnchor(entityAnchor)
+        }
+        if let arAnchor = arAnchors[uuid] {
+            arView.session.remove(anchor: arAnchor)
+        }
+        entityAnchors.removeValue(forKey: uuid)
+        arAnchors.removeValue(forKey: uuid)
+        specByID.removeValue(forKey: uuid)
+        boxControllers.removeValue(forKey: uuid)
+        boxModels.removeValue(forKey: uuid)
+        boxRevealed.removeValue(forKey: uuid)
+        placed.removeAll { $0.id == spec.id }
+        collectedBoxes += 1
+
+        let remaining = placed.filter { $0.kind == "musicbox" }.count
+        if remaining == 0 {
+            status.text = "🎉 全部八音盒都找到了！（共 \(collectedBoxes) 个）"
+        } else {
+            status.text = "找到 1 个八音盒，还剩 \(remaining) 个"
+        }
+    }
+
+    /// 每 0.25 秒检查一次距离，决定八音盒显形还是隐身
+    private func startTickTimer() {
+        guard tickTimer == nil else { return }
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+    }
+
+    private func tick() {
+        guard let frame = arView.session.currentFrame else { return }
+        let c = frame.camera.transform.columns.3
+        let cameraPos = SIMD3<Float>(c.x, c.y, c.z)
+
+        for (uuid, model) in boxModels {
+            guard let spec = specByID[uuid] else { continue }
+            let d = simd_distance(cameraPos, SIMD3<Float>(spec.x, spec.y, spec.z))
+            let reveal = d < 3.0
+            if boxRevealed[uuid] != reveal {
+                boxRevealed[uuid] = reveal
+                model.isEnabled = reveal
+            }
+        }
     }
 
     /// 创建 ARAnchor 并交给 session —— 锚点会自动进入世界地图
@@ -489,6 +653,28 @@ final class GameViewController: UIViewController {
 
         entityAnchors[anchor.identifier] = anchorEntity
         arAnchors[anchor.identifier] = anchor
+
+        // 八音盒：隐身 + 起播 + 启动节拍器
+        if spec.kind == "musicbox" {
+            model.isEnabled = false
+            boxModels[anchor.identifier] = model
+            boxRevealed[anchor.identifier] = false
+            startBoxAudio(uuid: anchor.identifier, anchorEntity: anchorEntity)
+            startTickTimer()
+            startBoxLoopTimer()
+        }
+    }
+
+    /// 八音盒曲子约 20 秒，到点重播一次
+    private func startBoxLoopTimer() {
+        guard boxLoopTimer == nil else { return }
+        boxLoopTimer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            for (_, controller) in self.boxControllers {
+                controller.stop()
+                controller.play()
+            }
+        }
     }
 
     // MARK: 拾取与放置
@@ -668,6 +854,15 @@ final class GameViewController: UIViewController {
     }
 
     private func clearAll(silent: Bool = false) {
+        tickTimer?.invalidate()
+        tickTimer = nil
+        boxLoopTimer?.invalidate()
+        boxLoopTimer = nil
+        boxControllers.removeAll()
+        boxModels.removeAll()
+        boxRevealed.removeAll()
+        collectedBoxes = 0
+
         for (_, anchorEntity) in entityAnchors {
             arView.scene.removeAnchor(anchorEntity)
         }
