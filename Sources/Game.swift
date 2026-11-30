@@ -296,7 +296,7 @@ final class GameViewController: UIViewController {
         // 唱片落到唱盘上
         let disc = SceneBuilder.makeRecord(melodyIndex: rec.melody, floating: false)
         disc.scale = SIMD3<Float>(repeating: 0.92)
-        disc.position = SIMD3<Float>(0, 0.152, 0)
+        disc.position = SIMD3<Float>(0, 0.4905, 0)
         gAnchor.addChild(disc)
         recordOnDisc = disc
 
@@ -389,7 +389,7 @@ final class GameViewController: UIViewController {
             if noteAccum > 0.30 {
                 noteAccum = 0
                 var p = gAnchor.position(relativeTo: nil)
-                p.y += 0.44
+                p.y += 1.40
                 spawnNote(at: p)
             }
         }
@@ -469,9 +469,17 @@ final class GameViewController: UIViewController {
             let controller = boxControllers[uuid]
             let wasAudible = boxAudible[uuid] ?? false
 
-            if d > 3.0 {
+            // 音量按二次曲线衰减：5 米处归零，近处变化更明显
+            if let anchor = entityAnchors[uuid] {
+                let raw = max(0.0, min(1.0, (5.0 - d) / 5.0))
+                var comp = anchor.spatialAudio ?? SpatialAudioComponent()
+                comp.gain = Double(raw * raw)
+                anchor.spatialAudio = comp
+            }
+
+            if d > 5.0 {
                 if wasAudible { controller?.stop(); boxAudible[uuid] = false }
-            } else if d < 2.7 {
+            } else if d < 4.7 {
                 if !wasAudible {
                     controller?.play()
                     boxAudible[uuid] = true
@@ -653,7 +661,7 @@ final class GameViewController: UIViewController {
 
             // 代码生成的地面光环：不依赖模型内部结构，usdz 与程序化版都适用
             let ring = ModelEntity(
-                mesh: .generateCylinder(height: 0.003, radius: 0.158),
+                mesh: .generateCylinder(height: 0.004, radius: 0.45),
                 materials: [Palette.material(Palette.teal.withAlphaComponent(0.5),
                                              metallic: 0, roughness: 0.5)]
             )

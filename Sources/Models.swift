@@ -330,7 +330,26 @@ enum SceneBuilder {
 
     // MARK: 唱片
 
+    /// 递归替换实体上的材质（用于给唱片换颜色）
+    private static func tint(_ e: Entity, _ m: Material) {
+        if var model = e.components[ModelComponent.self] {
+            model.materials = model.materials.map { _ in m }
+            e.components[ModelComponent.self] = model
+        }
+        for c in e.children { tint(c, m) }
+    }
+
     static func makeRecord(melodyIndex: Int, floating: Bool = true) -> Entity {
+        // 优先用 HD 唱片模型（已从留声机中分离），按曲目染色
+        if let hd = loadAsset("record") {
+            let color = Palette.recordColors[melodyIndex % Palette.recordColors.count]
+            tint(hd, Palette.material(color, metallic: 0.45, roughness: 0.16))
+            if floating {
+                hd.position = SIMD3<Float>(0, 0.09, 0)
+            }
+            return hd
+        }
+
         let root = Entity()
         root.name = "recordRoot"
 
