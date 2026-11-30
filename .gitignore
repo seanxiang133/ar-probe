@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# XcodeGen 生成的工程与 Info.plist（不要提交）
+*.xcodeproj/
+Supporting/
+
+# 构建产物
+build/
+DerivedData/
+*.ipa
+Payload/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved
+
+# Xcode 用户数据
+xcuserdata/
+*.xcuserstate
