@@ -504,7 +504,7 @@ final class GameViewController: UIViewController {
         let nearestBox = placed
             .filter { $0.kind == "musicbox" }
             .map { (spec: $0, dist: simd_distance(cameraPos, SIMD3<Float>($0.x, $0.y, $0.z))) }
-            .filter { $0.dist < 1.2 }
+            .filter { $0.dist < 0.9 }
             .min { $0.dist < $1.dist }
 
         if let box = nearestBox, let rec = nearestRecord {
@@ -615,7 +615,16 @@ final class GameViewController: UIViewController {
         for (uuid, model) in boxModels {
             guard let spec = specByID[uuid] else { continue }
             let d = simd_distance(cameraPos, SIMD3<Float>(spec.x, spec.y, spec.z))
-            let reveal = d < 3.0
+
+            // 手动收窄声音范围：1.5 米内满音量，5 米外完全静音
+            // （RealityKit 自带的衰减对小房间太宽松，这里再叠一层陡降曲线）
+            if let controller = boxControllers[uuid] {
+                let raw: Float = (5.0 - d) / 3.5
+                controller.volume = max(0.0, min(1.0, raw))
+            }
+
+            // 显形半径收窄到 2.2 米
+            let reveal = d < 2.2
             if boxRevealed[uuid] != reveal {
                 boxRevealed[uuid] = reveal
                 model.isEnabled = reveal
