@@ -5,7 +5,6 @@ options:
   deploymentTarget:
     iOS: "18.0"
   createIntermediateGroups: true
-  xcodeVersion: "15.0"
 
 settings:
   base:
@@ -27,7 +26,8 @@ targets:
         CFBundleShortVersionString: "1.0"
         CFBundleVersion: "1"
         UILaunchScreen: {}
-        NSCameraUsageDescription: �?App 需要使用相机进�?AR 空间扫描与游戏体验�?        UIRequiredDeviceCapabilities:
+        NSCameraUsageDescription: 本 App 需要使用相机进行 AR 空间扫描与游戏体验。
+        UIRequiredDeviceCapabilities:
           - arkit
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
