@@ -1,4 +1,4 @@
-﻿// 主控制器：空间锚定 + 唱片袋 + 留声机播放状态 + 音符特效
+// 主控制器：空间锚定 + 唱片袋 + 留声机播放状态 + 音符特效
 
 import UIKit
 import ARKit
@@ -462,7 +462,8 @@ final class GameViewController: UIViewController {
         }
         updateParticles(dt: dt)
 
-        // 八音盒缩放        for (uuid, model) in boxModels {
+        // 八音盒缩放
+        for (uuid, model) in boxModels {
             let target = boxTargetScale[uuid] ?? 0.001
             let cur = model.scale.x
             if abs(target - cur) > 0.001 {
@@ -654,7 +655,8 @@ final class GameViewController: UIViewController {
         }
     }
 
-    private func updateHUD() {        let rec = placed.filter { $0.kind == "record" }.count
+    private func updateHUD() {
+        let rec = placed.filter { $0.kind == "record" }.count
         let box = placed.filter { $0.kind == "musicbox" }.count
         let play = playingID == nil ? "静音" : "播放中"
         let text = "房间 \(rec) 张唱片 · \(box) 个八音盒 ｜ 袋中 \(collected.count) 张 ｜ \(play)"
