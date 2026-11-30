@@ -1,4 +1,4 @@
-name: Build iOS IPA
+﻿name: Build iOS IPA
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-14
     timeout-minutes: 40
 
     steps:
@@ -57,3 +57,4 @@ jobs:
           name: ARProbe-ipa
           path: ARProbe.ipa
           retention-days: 30
+
