@@ -1,4 +1,4 @@
-name: ARProbe
+﻿name: ARProbe
 
 options:
   bundleIdPrefix: com.aroffice
@@ -19,6 +19,8 @@ targets:
     deploymentTarget: "18.0"
     sources:
       - path: Sources
+      - path: Resources
+        buildPhase: resources
     info:
       path: Supporting/Info.plist
       properties:

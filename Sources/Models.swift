@@ -200,9 +200,32 @@ enum SceneBuilder {
         return ModelEntity(mesh: mesh, materials: [m])
     }
 
-    // MARK: 留声机
+    // MARK: 资源加载（Blender 导出的 usdz 优先，失败回退程序化几何）
+
+    private static func loadAsset(_ name: String) -> Entity? {
+        guard Bundle.main.url(forResource: name, withExtension: "usdz") != nil else { return nil }
+        return try? Entity.load(named: name)
+    }
 
     static func makeGramophone() -> Entity {
+        if let e = loadAsset("gramophone") {
+            e.name = "gramophoneRoot"
+            return e
+        }
+        return makeGramophoneProcedural()
+    }
+
+    static func makeMusicBox() -> Entity {
+        if let e = loadAsset("musicbox") {
+            e.name = "musicBoxRoot"
+            return e
+        }
+        return makeMusicBoxProcedural()
+    }
+
+    // MARK: 留声机（程序化回退版）
+
+    static func makeGramophoneProcedural() -> Entity {
         let root = Entity()
         root.name = "gramophoneRoot"
 
@@ -336,7 +359,7 @@ enum SceneBuilder {
 
     // MARK: 八音盒
 
-    static func makeMusicBox() -> Entity {
+    static func makeMusicBoxProcedural() -> Entity {
         let root = Entity()
         root.name = "musicBoxRoot"
 

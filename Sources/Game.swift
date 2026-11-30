@@ -330,9 +330,6 @@ final class GameViewController: UIViewController {
     }
 
     private func setGramophonePlaying(_ on: Bool) {
-        if let cone = hornEntity?.findEntity(named: "hornCone") as? ModelEntity {
-            cone.model?.materials = [Palette.metal(on ? Palette.teal : Palette.skyBlue)]
-        }
         if let ring = ringEntity {
             ring.scale = SIMD3<Float>(repeating: 1)
         }
@@ -374,10 +371,10 @@ final class GameViewController: UIViewController {
     private func frameUpdate(dt: Float) {
         timeAccum += dt
 
-        // 唱盘只在播放时转
-        if playingID != nil, let disc = turntable, dt > 0 {
+        // 播放中的唱片持续旋转（usdz 模型是合并网格，用唱片本体当转速指示）
+        if playingID != nil, let rec = recordOnDisc, dt > 0 {
             let delta = simd_quatf(angle: dt * 5.5, axis: SIMD3<Float>(0, 1, 0))
-            disc.orientation = simd_mul(delta, disc.orientation)
+            rec.orientation = simd_mul(delta, rec.orientation)
         }
 
         // 光环脉动
@@ -386,12 +383,14 @@ final class GameViewController: UIViewController {
             ring.scale = SIMD3<Float>(repeating: s)
         }
 
-        // 音符飘出
-        if playingID != nil, let horn = hornEntity {
+        // 音符飘出（从留声机上方）
+        if playingID != nil, let gid = gramophoneID, let gAnchor = entityAnchors[gid] {
             noteAccum += dt
             if noteAccum > 0.30 {
                 noteAccum = 0
-                spawnNote(at: horn.position(relativeTo: nil))
+                var p = gAnchor.position(relativeTo: nil)
+                p.y += 0.44
+                spawnNote(at: p)
             }
         }
         updateNotes(dt: dt)
@@ -651,9 +650,17 @@ final class GameViewController: UIViewController {
 
         if spec.kind == "gramophone" {
             gramophoneID = anchor.identifier
-            turntable = model.findEntity(named: "turntable")
-            hornEntity = model.findEntity(named: "gramophoneHorn")
-            ringEntity = model.findEntity(named: "gramophoneRing")
+
+            // 代码生成的地面光环：不依赖模型内部结构，usdz 与程序化版都适用
+            let ring = ModelEntity(
+                mesh: .generateCylinder(height: 0.003, radius: 0.158),
+                materials: [Palette.material(Palette.teal.withAlphaComponent(0.5),
+                                             metallic: 0, roughness: 0.5)]
+            )
+            ring.position = SIMD3<Float>(0, 0.003, 0)
+            model.addChild(ring)
+            ringEntity = ring
+
             // 恢复上次播放中的唱片
             if let pid = playingID, let rec = collected.first(where: { $0.id == pid }) {
                 playRecord(rec, on: anchorEntity)
