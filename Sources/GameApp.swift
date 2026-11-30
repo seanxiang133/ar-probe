@@ -1,14 +1,12 @@
 // ============================================================
-// AR 办公室小游戏 · M1b「玩法1：唱片与留声机」
+// AR 办公室小游戏 · M1c「锚点持久化修正」
 //
-// 玩法：
-//   布置阶段（一次性）
-//     · 点「留声机」→ 点桌面  → 放一台留声机
-//     · 点「唱片」  → 点桌面  → 放一张唱片（可放多张，颜色/曲子各不同）
-//   游玩阶段（默认）
-//     · 点唱片      → 拾取，唱片浮在屏幕前
-//     · 走近留声机点它 → 放上去并播放对应音乐
-//   「保存」「清空」照旧
+// 相对 M1b 的关键修正：
+//   物体不再用 AnchorEntity(world:) 钉在场景坐标里，
+//   而是使用 ARAnchor —— 锚点会随 ARWorldMap 一起保存，
+//   重定位完成后由 ARKit 以原存档位姿归还，坐标系保持一致。
+//
+// 这样解决了「杀掉重开，模型整体抬高 20~30cm」的问题。
 // ============================================================
 
 import SwiftUI
@@ -131,7 +129,7 @@ final class MusicSynth {
 // MARK: - 数据模型
 
 struct PlacedObject: Codable {
-    var id: String
+    var id: String            // ARAnchor.identifier 的 uuidString
     var kind: String          // "gramophone" | "record"
     var x: Float
     var y: Float
@@ -148,9 +146,9 @@ struct SceneSpec: Codable {
 enum SceneBuilder {
 
     static let recordColors: [UIColor] = [
-        UIColor(red: 0.95, green: 0.36, blue: 0.32, alpha: 1),   // 珊瑚红
-        UIColor(red: 0.32, green: 0.72, blue: 0.95, alpha: 1),   // 天蓝
-        UIColor(red: 0.62, green: 0.45, blue: 0.92, alpha: 1)    // 紫罗兰
+        UIColor(red: 0.95, green: 0.36, blue: 0.32, alpha: 1),
+        UIColor(red: 0.32, green: 0.72, blue: 0.95, alpha: 1),
+        UIColor(red: 0.62, green: 0.45, blue: 0.92, alpha: 1)
     ]
 
     static func makeGramophone() -> Entity {
@@ -166,7 +164,6 @@ enum SceneBuilder {
 
         let disc = ModelEntity(mesh: .generateCylinder(height: 0.012, radius: 0.10), materials: [brass])
         disc.position = SIMD3<Float>(0, 0.056, 0)
-        disc.name = "turntable"
         root.addChild(disc)
 
         let post = ModelEntity(mesh: .generateCylinder(height: 0.20, radius: 0.018), materials: [brass])
@@ -198,10 +195,8 @@ enum SceneBuilder {
             mesh: .generateCylinder(height: 0.012, radius: 0.095),
             materials: [SimpleMaterial(color: color, isMetallic: true)]
         )
-        body.position = SIMD3<Float>(0, 0, 0)
         root.addChild(body)
 
-        // 中心孔位的小圆点，视觉上更像唱片
         let hole = ModelEntity(
             mesh: .generateCylinder(height: 0.014, radius: 0.018),
             materials: [SimpleMaterial(color: UIColor(white: 0.15, alpha: 1), isMetallic: false)]
@@ -209,7 +204,6 @@ enum SceneBuilder {
         hole.position = SIMD3<Float>(0, 0.001, 0)
         root.addChild(hole)
 
-        // 光环，方便在房间里找到
         let glow = ModelEntity(
             mesh: .generateCylinder(height: 0.002, radius: 0.145),
             materials: [SimpleMaterial(color: color.withAlphaComponent(0.35), isMetallic: false)]
@@ -218,6 +212,17 @@ enum SceneBuilder {
         root.addChild(glow)
 
         return root
+    }
+
+    /// 根据存档里的 kind 生成对应模型
+    static func make(for spec: PlacedObject) -> Entity {
+        if spec.kind == "gramophone" {
+            return makeGramophone()
+        } else {
+            let rec = makeRecord(melodyIndex: spec.melodyIndex)
+            rec.position = SIMD3<Float>(0, 0.09, 0)   // 稍微悬浮，好找
+            return rec
+        }
     }
 }
 
@@ -235,11 +240,16 @@ final class GameViewController: UIViewController {
     private var pending: Pending?
     private var holdingMelody: Int?
 
+    // ARAnchor 驱动的物体管理
     private var placed: [PlacedObject] = []
-    private var objectAnchors: [String: AnchorEntity] = [:]
+    private var specByID: [UUID: PlacedObject] = [:]
+    private var arAnchors: [UUID: ARAnchor] = [:]
+    private var entityAnchors: [UUID: AnchorEntity] = [:]
 
     private let cameraAnchor = AnchorEntity(.camera)
     private var heldEntity: Entity?
+
+    private var restoreFallbackScheduled = false
 
     private var mapURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -369,44 +379,36 @@ final class GameViewController: UIViewController {
     @objc private func onTap(_ g: UITapGestureRecognizer) {
         let point = g.location(in: arView)
 
-        // 1. 布置模式：先看有没有打到平面
         if let mode = pending {
             guard let hit = firstPlaneHit(at: point) else {
                 status.text = "没打到平面 —— 先把设备对着桌面扫一扫"
                 return
             }
             switch mode {
-            case .gramophone:
-                placeGramophone(at: hit)
-            case .record:
-                placeRecord(at: hit)
+            case .gramophone: placeGramophone(transform: hit)
+            case .record:     placeRecord(transform: hit)
             }
             pending = nil
             return
         }
 
-        // 2. 游玩模式：先看点到什么
         if let hitEntity = arView.entity(at: point), let id = objectID(for: hitEntity),
-           let spec = placed.first(where: { $0.id == id }) {
-
+           let spec = specByID[id] {
             if spec.kind == "record" {
                 pickUpRecord(spec: spec)
+            } else if let melody = holdingMelody {
+                putOnGramophone(spec: spec, melodyIndex: melody)
             } else {
-                if let melody = holdingMelody {
-                    putOnGramophone(spec: spec, melodyIndex: melody)
-                } else {
-                    status.text = "手上没有唱片 —— 先去找一张"
-                }
+                status.text = "手上没有唱片 —— 先去找一张"
             }
             return
         }
 
-        // 3. 兜底：不依赖精确命中，按 3D 距离判定（走近就能交互）
+        // 兜底：按 3D 距离判定
         guard let frame = arView.session.currentFrame else { return }
         let c = frame.camera.transform.columns.3
         let cameraPos = SIMD3<Float>(c.x, c.y, c.z)
 
-        // 3.1 手上有唱片，附近有留声机 → 放上去
         if let melody = holdingMelody {
             let nearest = placed
                 .filter { $0.kind == "gramophone" }
@@ -421,7 +423,6 @@ final class GameViewController: UIViewController {
             return
         }
 
-        // 3.2 附近有唱片 → 拾取最近那张
         let nearestRecord = placed
             .filter { $0.kind == "record" }
             .map { (spec: $0, dist: simd_distance(cameraPos, SIMD3<Float>($0.x, $0.y, $0.z))) }
@@ -435,54 +436,59 @@ final class GameViewController: UIViewController {
         status.text = "附近没有可交互的物件：唱片要走近到 1.5 米内"
     }
 
-    private func firstPlaneHit(at point: CGPoint) -> SIMD3<Float>? {
+    private func firstPlaneHit(at point: CGPoint) -> simd_float4x4? {
         let results = arView.raycast(from: point, allowing: .estimatedPlane, alignment: .any)
-        guard let hit = results.first else { return nil }
-        let t = hit.worldTransform
-        return SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        return results.first?.worldTransform
     }
 
     // MARK: 放置
 
-    private func placeGramophone(at pos: SIMD3<Float>) {
+    private func placeGramophone(transform: simd_float4x4) {
         if placed.contains(where: { $0.kind == "gramophone" }) {
             status.text = "已经有一台留声机了（先点「清空」重来）"
             return
         }
-        let uid = addObject(kind: "gramophone", at: pos, melodyIndex: 0)
-        if let anchor = objectAnchors[uid] {
-            let g = SceneBuilder.makeGramophone()
-            g.generateCollisionShapes(recursive: true)
-            anchor.addChild(g)
-        }
+        addAnchorEntity(kind: "gramophone", transform: transform, melodyIndex: 0)
         status.text = "留声机已放好。现在点「唱片」放几张唱片。"
     }
 
-    private func placeRecord(at pos: SIMD3<Float>) {
+    private func placeRecord(transform: simd_float4x4) {
         let count = placed.filter { $0.kind == "record" }.count
         let melody = count % 3
-        let uid = addObject(kind: "record", at: pos, melodyIndex: melody)
-        if let anchor = objectAnchors[uid] {
-            let rec = SceneBuilder.makeRecord(melodyIndex: melody)
-            rec.position = SIMD3<Float>(0, 0.09, 0)   // 稍微悬浮，好找
-            rec.generateCollisionShapes(recursive: true)
-            anchor.addChild(rec)
-        }
-        status.text = "唱片 \(count + 1) 已放好（第 \(melody + 1) 首）。继续放或直接去试。"
+        addAnchorEntity(kind: "record", transform: transform, melodyIndex: melody)
+        status.text = "唱片 \(count + 1) 已放好（第 \(melody + 1) 首）。"
     }
 
-    @discardableResult
-    private func addObject(kind: String, at pos: SIMD3<Float>, melodyIndex: Int) -> String {
-        let uid = UUID().uuidString
-        let anchor = AnchorEntity(world: pos)
-        arView.scene.addAnchor(anchor)
-        objectAnchors[uid] = anchor
-        placed.append(PlacedObject(
-            id: uid, kind: kind,
-            x: pos.x, y: pos.y, z: pos.z,
+    /// 创建 ARAnchor 并交给 session —— 锚点会自动进入世界地图
+    private func addAnchorEntity(kind: String, transform: simd_float4x4, melodyIndex: Int) {
+        let anchor = ARAnchor(transform: transform)
+        let spec = PlacedObject(
+            id: anchor.identifier.uuidString,
+            kind: kind,
+            x: transform.columns.3.x,
+            y: transform.columns.3.y,
+            z: transform.columns.3.z,
             melodyIndex: melodyIndex
-        ))
-        return uid
+        )
+        specByID[anchor.identifier] = spec
+        arAnchors[anchor.identifier] = anchor
+        placed.append(spec)
+        arView.session.add(anchor: anchor)   // 触发 didAdd，在那里建实体
+    }
+
+    /// 由 ARAnchor 生成 RealityKit 锚点与模型
+    private func buildEntity(for anchor: ARAnchor) {
+        guard let spec = specByID[anchor.identifier] else { return }
+        guard entityAnchors[anchor.identifier] == nil else { return }
+
+        let anchorEntity = AnchorEntity(anchor: anchor)
+        let model = SceneBuilder.make(for: spec)
+        model.generateCollisionShapes(recursive: true)
+        anchorEntity.addChild(model)
+        arView.scene.addAnchor(anchorEntity)
+
+        entityAnchors[anchor.identifier] = anchorEntity
+        arAnchors[anchor.identifier] = anchor
     }
 
     // MARK: 拾取与放置
@@ -492,10 +498,17 @@ final class GameViewController: UIViewController {
             status.text = "手上已经有一张唱片了"
             return
         }
-        guard let anchor = objectAnchors[spec.id] else { return }
+        guard let uuid = UUID(uuidString: spec.id) else { return }
 
-        arView.scene.removeAnchor(anchor)
-        objectAnchors.removeValue(forKey: spec.id)
+        if let entityAnchor = entityAnchors[uuid] {
+            arView.scene.removeAnchor(entityAnchor)
+        }
+        if let arAnchor = arAnchors[uuid] {
+            arView.session.remove(anchor: arAnchor)
+        }
+        entityAnchors.removeValue(forKey: uuid)
+        arAnchors.removeValue(forKey: uuid)
+        specByID.removeValue(forKey: uuid)
         placed.removeAll { $0.id == spec.id }
 
         let held = SceneBuilder.makeRecord(melodyIndex: spec.melodyIndex)
@@ -509,7 +522,7 @@ final class GameViewController: UIViewController {
     }
 
     private func putOnGramophone(spec: PlacedObject, melodyIndex: Int) {
-        guard let anchor = objectAnchors[spec.id] else { return }
+        guard let uuid = UUID(uuidString: spec.id), let anchorEntity = entityAnchors[uuid] else { return }
 
         if let held = heldEntity {
             held.removeFromParent()
@@ -517,13 +530,12 @@ final class GameViewController: UIViewController {
         }
         holdingMelody = nil
 
-        // 唱片落到唱盘上
         let disc = SceneBuilder.makeRecord(melodyIndex: melodyIndex)
         disc.scale = SIMD3<Float>(repeating: 0.9)
         disc.position = SIMD3<Float>(0, 0.07, 0)
-        anchor.addChild(disc)
+        anchorEntity.addChild(disc)
 
-        playMelody(on: anchor, index: melodyIndex)
+        playMelody(on: anchorEntity, index: melodyIndex)
     }
 
     private func playMelody(on anchor: AnchorEntity, index: Int) {
@@ -542,13 +554,11 @@ final class GameViewController: UIViewController {
         }
     }
 
-    // MARK: 命中对象反查
-
-    private func objectID(for entity: Entity?) -> String? {
+    private func objectID(for entity: Entity?) -> UUID? {
         var current: Entity? = entity
         while let e = current {
-            for (id, anchor) in objectAnchors where anchor === e {
-                return id
+            for (uuid, anchorEntity) in entityAnchors where anchorEntity === e {
+                return uuid
             }
             current = e.parent
         }
@@ -557,7 +567,6 @@ final class GameViewController: UIViewController {
 
     // MARK: 存档
 
-    /// 启动时如果已有存档，自动恢复（真实游戏的行为）
     private func autoLoadIfNeeded() {
         guard FileManager.default.fileExists(atPath: mapURL.path),
               FileManager.default.fileExists(atPath: specURL.path) else {
@@ -586,9 +595,9 @@ final class GameViewController: UIViewController {
                 let g = self.placed.filter { $0.kind == "gramophone" }.count
                 let r = self.placed.filter { $0.kind == "record" }.count
                 self.status.text = String(
-                    format: "✅ 已保存 %.1f KB ｜ 留声机 %d 台 · 唱片 %d 张",
-                    Double(mapData.count) / 1024.0, g, r
-                ) + "\n杀掉 App 重开 → 点「加载」验证。"
+                    format: "✅ 已保存 %.1f KB ｜ 留声机 %d 台 · 唱片 %d 张 · 地图锚点 %d 个",
+                    Double(mapData.count) / 1024.0, g, r, map.anchors.count
+                ) + "\n杀掉 App 重开验证。"
             } catch {
                 self.status.text = "❌ 写入失败：\(error.localizedDescription)"
             }
@@ -608,39 +617,66 @@ final class GameViewController: UIViewController {
             let json = try Data(contentsOf: specURL)
             let spec = try JSONDecoder().decode(SceneSpec.self, from: json)
 
-            clearAll()
+            // 先清空，再把 spec 登记好，等 ARKit 把锚点还回来时据此重建
+            clearAll(silent: true)
             placed = spec.objects
-            for obj in placed {
-                let anchor = AnchorEntity(world: SIMD3<Float>(obj.x, obj.y, obj.z))
-                if obj.kind == "gramophone" {
-                    let g = SceneBuilder.makeGramophone()
-                    g.generateCollisionShapes(recursive: true)
-                    anchor.addChild(g)
-                } else {
-                    let rec = SceneBuilder.makeRecord(melodyIndex: obj.melodyIndex)
-                    rec.position = SIMD3<Float>(0, 0.09, 0)
-                    rec.generateCollisionShapes(recursive: true)
-                    anchor.addChild(rec)
+            specByID.removeAll()
+            for obj in spec.objects {
+                if let uuid = UUID(uuidString: obj.id) {
+                    specByID[uuid] = obj
                 }
-                arView.scene.addAnchor(anchor)
-                objectAnchors[obj.id] = anchor
             }
 
             runSession(initialMap: map)
 
             let g = placed.filter { $0.kind == "gramophone" }.count
             let r = placed.filter { $0.kind == "record" }.count
-            status.text = "已加载：留声机 \(g) 台 · 唱片 \(r) 张，正在重定位…"
+            status.text = "已载入：留声机 \(g) 台 · 唱片 \(r) 张\n等待 ARKit 重定位并归还锚点…"
+
+            scheduleRestoreFallback()
         } catch {
             status.text = "❌ 读取失败：\(error.localizedDescription)"
         }
     }
 
-    private func clearAll() {
-        for (_, anchor) in objectAnchors {
-            arView.scene.removeAnchor(anchor)
+    /// 兜底：若 4 秒后仍有锚点没被归还，就用存档坐标强行放出来（可能略有偏差，但不会消失）
+    private func scheduleRestoreFallback() {
+        guard !restoreFallbackScheduled else { return }
+        restoreFallbackScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self = self else { return }
+            self.restoreFallbackScheduled = false
+
+            var missing = 0
+            for spec in self.placed {
+                guard let uuid = UUID(uuidString: spec.id) else { continue }
+                if self.entityAnchors[uuid] == nil {
+                    missing += 1
+                    let world = SIMD3<Float>(spec.x, spec.y, spec.z)
+                    let anchorEntity = AnchorEntity(world: world)
+                    let model = SceneBuilder.make(for: spec)
+                    model.generateCollisionShapes(recursive: true)
+                    anchorEntity.addChild(model)
+                    self.arView.scene.addAnchor(anchorEntity)
+                    self.entityAnchors[uuid] = anchorEntity
+                }
+            }
+            if missing > 0 {
+                self.status.text = "⚠️ \(missing) 个物体未从地图归还，已按存档坐标补放"
+            }
         }
-        objectAnchors.removeAll()
+    }
+
+    private func clearAll(silent: Bool = false) {
+        for (_, anchorEntity) in entityAnchors {
+            arView.scene.removeAnchor(anchorEntity)
+        }
+        for (_, arAnchor) in arAnchors {
+            arView.session.remove(anchor: arAnchor)
+        }
+        entityAnchors.removeAll()
+        arAnchors.removeAll()
+        specByID.removeAll()
         placed.removeAll()
         if let held = heldEntity {
             held.removeFromParent()
@@ -648,13 +684,22 @@ final class GameViewController: UIViewController {
         }
         holdingMelody = nil
         pending = nil
-        status.text = "已清空"
+        if !silent { status.text = "已清空" }
     }
 }
 
-// MARK: - 追踪状态
+// MARK: - 会话委托
 
 extension GameViewController: ARSessionDelegate {
+
+    func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        for anchor in anchors {
+            // 只处理我们自己创建的锚点（平面锚点由 RealityKit 自己管）
+            guard specByID[anchor.identifier] != nil else { continue }
+            buildEntity(for: anchor)
+        }
+    }
+
     func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
         let text: String
         switch camera.trackingState {
@@ -671,7 +716,7 @@ extension GameViewController: ARSessionDelegate {
             case .insufficientFeatures:
                 text = "tracking: ⚠️ 特征点不足（别对着白墙）"
             case .relocalizing:
-                text = "tracking: ⚠️ 正在重定位"
+                text = "tracking: ⚠️ 正在重定位（对准上次保存的区域）"
             @unknown default:
                 text = "tracking: ⚠️ \(reason)"
             }
