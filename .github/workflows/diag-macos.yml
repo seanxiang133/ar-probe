@@ -1,0 +1,13 @@
+﻿name: DiagMacOS
+on:
+  workflow_dispatch:
+jobs:
+  ping:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Hello
+        run: |
+          echo "macOS runner works"
+          sw_vers
+          xcodebuild -version
