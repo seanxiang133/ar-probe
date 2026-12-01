@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-13
+    runs-on: macos-latest
     timeout-minutes: 40
 
     steps:
@@ -57,5 +57,6 @@ jobs:
           name: ARProbe-ipa
           path: ARProbe.ipa
           retention-days: 30
+
 
 
